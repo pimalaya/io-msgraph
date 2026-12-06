@@ -6,8 +6,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
@@ -20,17 +21,17 @@ use crate::v1::{
 };
 
 /// One page of attachments.
-pub type MsgraphAttachmentsListResponse = MsgraphPage<MsgraphAttachment>;
+pub type MsgraphAttachmentListResponse = MsgraphPage<MsgraphAttachment>;
 
 /// Lists the attachments of a Microsoft Graph message.
 ///
 /// Lists the attachments of the message `message_id`.
-pub async fn msgraph_attachments_list<V: Yields<HttpSend>>(
+pub async fn msgraph_attachment_list<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     message_id: &str,
-) -> Result<MsgraphSendOutput<MsgraphAttachmentsListResponse>, MsgraphSendError> {
+) -> Result<MsgraphSendOutput<MsgraphAttachmentListResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph attachments listing");
     trace!("message_id: {message_id:?}");
 
@@ -39,7 +40,7 @@ pub async fn msgraph_attachments_list<V: Yields<HttpSend>>(
         "{user}/messages/{}/attachments",
         path_segment(message_id)?
     ))?;
-    let request = MsgraphRequest::get(auth, url);
+    let request = MsgraphRequest::get(http_auth, url);
 
     let out = msgraph_send(io, request).await?;
     debug!("attachments listed");

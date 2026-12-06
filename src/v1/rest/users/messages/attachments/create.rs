@@ -15,8 +15,9 @@ use alloc::{format, string::String, vec::Vec};
 
 use base64_codec::codec::Base64Codec;
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
@@ -58,7 +59,7 @@ struct MsgraphAttachmentCreateRequest<'a> {
 /// [`MsgraphSendError::InvalidRequest`].
 pub async fn msgraph_attachment_create<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     message_id: &str,
     name: &str,
@@ -94,7 +95,7 @@ pub async fn msgraph_attachment_create<V: Yields<HttpSend>>(
         content_bytes,
         content_type,
     };
-    let request = MsgraphRequest::post_json(auth, url, &body)?;
+    let request = MsgraphRequest::post_json(http_auth, url, &body)?;
 
     let out = msgraph_send(io, request).await?;
     debug!("attachment created");

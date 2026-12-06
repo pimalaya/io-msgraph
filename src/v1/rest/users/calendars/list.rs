@@ -5,8 +5,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
@@ -21,11 +22,11 @@ use crate::v1::{
 };
 
 /// One page of calendars.
-pub type MsgraphCalendarsListResponse = MsgraphPage<MsgraphCalendar>;
+pub type MsgraphCalendarListResponse = MsgraphPage<MsgraphCalendar>;
 
 /// OData query parameters for listing calendars.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub struct MsgraphCalendarsListParams<'a> {
+pub struct MsgraphCalendarListParams<'a> {
     /// Maximum number of calendars per page (`$top`).
     #[serde(rename = "$top")]
     pub top: Option<u32>,
@@ -43,12 +44,12 @@ pub struct MsgraphCalendarsListParams<'a> {
 /// Lists the Microsoft Graph calendars of the user.
 ///
 /// Lists the user's calendars.
-pub async fn msgraph_calendars_list<V: Yields<HttpSend>>(
+pub async fn msgraph_calendar_list<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
-    params: &MsgraphCalendarsListParams<'_>,
-) -> Result<MsgraphSendOutput<MsgraphCalendarsListResponse>, MsgraphSendError> {
+    params: &MsgraphCalendarListParams<'_>,
+) -> Result<MsgraphSendOutput<MsgraphCalendarListResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph calendars listing");
     trace!("params: {params:?}");
 
@@ -56,7 +57,7 @@ pub async fn msgraph_calendars_list<V: Yields<HttpSend>>(
     let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/calendars"))?;
     url.query_pairs_mut().extend_pairs(to_query_pairs(params));
 
-    let request = MsgraphRequest::get(auth, url);
+    let request = MsgraphRequest::get(http_auth, url);
 
     let out = msgraph_send(io, request).await?;
     debug!("calendars listed");

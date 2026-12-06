@@ -6,8 +6,10 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
+use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
@@ -16,17 +18,17 @@ use crate::v1::{
     query::to_query_pairs,
     rest::users::todo::tasks::MsgraphTodoTask,
     send::{
-        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, MsgraphUrlLog,
-        msgraph_send, path_segment, user_path,
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
 /// One page of tasks.
-pub type MsgraphTodoTasksListResponse = MsgraphPage<MsgraphTodoTask>;
+pub type MsgraphTodoTaskListResponse = MsgraphPage<MsgraphTodoTask>;
 
 /// OData query parameters for listing tasks.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub struct MsgraphTodoTasksListParams<'a> {
+pub struct MsgraphTodoTaskListParams<'a> {
     /// Maximum number of tasks per page (`$top`).
     #[serde(rename = "$top")]
     pub top: Option<u32>,
@@ -56,14 +58,14 @@ pub struct MsgraphTodoTasksListParams<'a> {
 /// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
 /// across pages: ask it again on every page request, the ones built
 /// from an `@odata.nextLink` included.
-pub async fn msgraph_todo_tasks_list<V: Yields<HttpSend>>(
+pub async fn msgraph_todo_task_list<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     list_id: &str,
-    params: &MsgraphTodoTasksListParams<'_>,
+    params: &MsgraphTodoTaskListParams<'_>,
     max_page_size: Option<u32>,
-) -> Result<MsgraphSendOutput<MsgraphTodoTasksListResponse>, MsgraphSendError> {
+) -> Result<MsgraphSendOutput<MsgraphTodoTaskListResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph to do tasks listing");
     trace!("list: {list_id:?}");
     trace!("params: {params:?}");
@@ -73,7 +75,7 @@ pub async fn msgraph_todo_tasks_list<V: Yields<HttpSend>>(
     let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
     url.query_pairs_mut().extend_pairs(to_query_pairs(params));
 
-    let request = MsgraphRequest::get(auth, url).max_page_size_opt(max_page_size);
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 
     let out = msgraph_send(io, request).await?;
     debug!("to do tasks listed");
@@ -89,17 +91,17 @@ pub async fn msgraph_todo_tasks_list<V: Yields<HttpSend>>(
 /// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
 /// across pages: ask it again on every page request, the ones built
 /// from an `@odata.nextLink` included.
-pub async fn msgraph_todo_tasks_list_from_link<V: Yields<HttpSend>>(
+pub async fn msgraph_todo_task_list_from_link<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     link: &str,
     max_page_size: Option<u32>,
-) -> Result<MsgraphSendOutput<MsgraphTodoTasksListResponse>, MsgraphSendError> {
+) -> Result<MsgraphSendOutput<MsgraphTodoTaskListResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph to do tasks listing from link");
-    trace!("link: {}", MsgraphUrlLog(link));
+    trace!("link: {}", HttpUrlLog(link));
 
     let url = link_url(link)?;
-    let request = MsgraphRequest::get(auth, url).max_page_size_opt(max_page_size);
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 
     let out = msgraph_send(io, request).await?;
     debug!("to do tasks listed");

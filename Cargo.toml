@@ -18,11 +18,31 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["client", "std"]
-client = ["dep:base64-codec", "dep:io-free", "dep:io-http", "io-http/client", "dep:log", "dep:thiserror", "dep:url"]
+client = ["dep:base64-codec", "dep:io-free", "dep:io-http", "io-http/client", "dep:log", "dep:secrecy", "dep:thiserror", "dep:url"]
 std = ["client", "io-http/std", "dep:pimalaya-stream", "pimalaya-stream/net"]
 schemars = ["dep:schemars"]
 ical = ["dep:ical-rs", "dep:jiff"]
 vcard = ["dep:vcard-rs"]
+
+[[test]]
+name = "common"
+path = "tests/common.rs"
+required-features = ["client"]
+
+[[test]]
+name = "coroutines"
+path = "tests/coroutines.rs"
+required-features = ["client"]
+
+[[test]]
+name = "logs"
+path = "tests/logs.rs"
+required-features = ["client"]
+
+[[test]]
+name = "msgraph"
+path = "tests/msgraph.rs"
+required-features = ["std"]
 
 [dev-dependencies]
 env_logger = "0.11"
@@ -40,6 +60,7 @@ jiff = { version = "1", default-features = false, features = ["alloc"], optional
 log = { version = "0.4", default-features = false, optional = true }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
 schemars = { version = "1", optional = true, default-features = false, features = ["derive"] }
+secrecy = { version = "0.10", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 thiserror = { version = "2", default-features = false, optional = true }

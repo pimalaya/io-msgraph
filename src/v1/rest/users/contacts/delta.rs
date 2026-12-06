@@ -3,7 +3,7 @@
 //!
 //! An initial request (no delta link) enumerates every contact and
 //! ends with an `@odata.deltaLink`; feeding that link back through
-//! [`msgraph_contacts_delta_from_link`] returns only what changed since,
+//! [`msgraph_contact_delta_from_link`] returns only what changed since,
 //! removals arriving as `@removed`-marked rows. An expired link answers
 //! HTTP 410; the consumer falls back to an initial request.
 //!
@@ -12,8 +12,10 @@
 use alloc::{format, string::String};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
+use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -21,8 +23,8 @@ use crate::v1::{
     page::{MsgraphPage, link_url},
     rest::users::contacts::MsgraphContact,
     send::{
-        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, MsgraphUrlLog,
-        msgraph_send, path_segment, user_path,
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
@@ -30,7 +32,7 @@ use crate::v1::{
 ///
 /// More pages follow through `next_link`; the round ends when
 /// `delta_link` arrives (the token of the next round).
-pub type MsgraphContactsDeltaResponse = MsgraphPage<MsgraphContactDelta>;
+pub type MsgraphContactDeltaResponse = MsgraphPage<MsgraphContactDelta>;
 
 /// One contact row of a delta page: the contact (only its id when the
 /// row is a removal), plus the `@removed` marker.
@@ -62,16 +64,16 @@ pub struct MsgraphRemoved {
 /// along). `max_page_size` asks Graph for at most that many items per
 /// page (`Prefer: odata.maxpagesize={size}`, see
 /// [`MsgraphRequest::max_page_size`]); Graph keeps no memory of it across
-/// pages: ask it again on every [`msgraph_contacts_delta_from_link`] of
+/// pages: ask it again on every [`msgraph_contact_delta_from_link`] of
 /// the round.
-pub async fn msgraph_contacts_delta<V: Yields<HttpSend>>(
+pub async fn msgraph_contact_delta<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     folder: Option<&str>,
     select: Option<&str>,
     max_page_size: Option<u32>,
-) -> Result<MsgraphSendOutput<MsgraphContactsDeltaResponse>, MsgraphSendError> {
+) -> Result<MsgraphSendOutput<MsgraphContactDeltaResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph contacts delta");
     trace!("folder: {folder:?}");
 
@@ -88,7 +90,7 @@ pub async fn msgraph_contacts_delta<V: Yields<HttpSend>>(
         url.query_pairs_mut().append_pair("$select", select);
     }
 
-    let request = MsgraphRequest::get(auth, url).max_page_size_opt(max_page_size);
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 
     let out = msgraph_send(io, request).await?;
     debug!("contacts delta page received");
@@ -103,17 +105,17 @@ pub async fn msgraph_contacts_delta<V: Yields<HttpSend>>(
 /// The link already carries the folder, the `$select` and the
 /// server-issued token, so it is sent as-is through a plain GET. A link
 /// off the Microsoft Graph origin is refused.
-pub async fn msgraph_contacts_delta_from_link<V: Yields<HttpSend>>(
+pub async fn msgraph_contact_delta_from_link<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     link: &str,
     max_page_size: Option<u32>,
-) -> Result<MsgraphSendOutput<MsgraphContactsDeltaResponse>, MsgraphSendError> {
+) -> Result<MsgraphSendOutput<MsgraphContactDeltaResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph contacts delta from link");
-    trace!("link: {}", MsgraphUrlLog(link));
+    trace!("link: {}", HttpUrlLog(link));
 
     let url = link_url(link)?;
-    let request = MsgraphRequest::get(auth, url).max_page_size_opt(max_page_size);
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 
     let out = msgraph_send(io, request).await?;
     debug!("contacts delta page received");

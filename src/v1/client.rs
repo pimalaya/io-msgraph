@@ -1,13 +1,13 @@
 //! # Microsoft Graph client surfaces
 //!
 //! Two traits and one implementation of them. [`MsgraphClient`] and
-//! [`MsgraphClientAsync`] carry the operation surface: implement `run`,
-//! which pumps a coroutine over io-http's [`Http`] vocabulary against a
-//! transport, and the accessors to the bearer credential and the mailbox
-//! owner, and inherit every operation. [`MsgraphClientStd`] is the
-//! opinionated blocking implementation: io-http's [`HttpClientStd`], an
-//! [`HttpLayer`] keeping one connection per origin over pimalaya-stream's
-//! [`NetHost`].
+//! [`MsgraphClientAsync`] carry the operation surface (`client` feature,
+//! no std): implement `run`, which pumps a coroutine over io-http's
+//! [`Http`] vocabulary against a transport, and the accessors to the
+//! credential and the mailbox owner, and inherit every operation.
+//! [`MsgraphClientStd`] (`std` feature) is the opinionated blocking
+//! implementation: io-http's [`HttpClientStd`], an [`HttpLayer`] keeping
+//! one connection per origin over pimalaya-stream's [`NetHost`].
 //!
 //! The crate picks no TLS provider: the application enables one on
 //! pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`), and
@@ -18,16 +18,22 @@
 //!
 //! ```rust,no_run
 //! use io_msgraph::v1::client::{MsgraphClient, MsgraphClientStd};
+//! use secrecy::SecretString;
 //!
-//! let mut client = MsgraphClientStd::new("token", Default::default());
+//! let http_auth = SecretString::from("Bearer token");
+//! let mut client = MsgraphClientStd::new(http_auth, Default::default());
 //! let me = client.me().unwrap().response;
 //!
 //! println!("user principal name: {:?}", me.user_principal_name);
 //! ```
 //!
 //! [`HttpLayer`]: io_http::layer::HttpLayer
+//! [`HttpClientStd`]: io_http::client::HttpClientStd
+//! [`NetHost`]: pimalaya_stream::net::NetHost
 
-use core::{fmt, future::Future, time::Duration};
+use core::future::Future;
+#[cfg(feature = "std")]
+use core::{fmt, time::Duration};
 
 use alloc::{
     boxed::Box,
@@ -36,12 +42,12 @@ use alloc::{
 };
 
 use io_free::io::Io;
-use io_http::{
-    client::{HttpClient, HttpClientError, HttpClientStd},
-    coroutine::{Http, HttpSendError},
-    rfc6750::bearer::HttpAuthBearer,
-};
+#[cfg(feature = "std")]
+use io_http::client::{HttpClient, HttpClientError, HttpClientStd};
+use io_http::coroutine::{Http, HttpSendError, http_send_error};
+#[cfg(feature = "std")]
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
+use secrecy::SecretString;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
@@ -57,21 +63,20 @@ use crate::v1::{
                 delete::msgraph_calendar_delete,
                 get::msgraph_calendar_get,
                 list::{
-                    MsgraphCalendarsListParams, MsgraphCalendarsListResponse,
-                    msgraph_calendars_list,
+                    MsgraphCalendarListParams, MsgraphCalendarListResponse, msgraph_calendar_list,
                 },
                 permanent_delete::msgraph_calendar_permanent_delete,
                 update::msgraph_calendar_update,
             },
             contact_folders::{
                 MsgraphContactFolder,
-                child_folders::msgraph_contact_child_folders_list,
+                child_folders::msgraph_contact_child_folder_list,
                 create::msgraph_contact_folder_create,
                 delete::msgraph_contact_folder_delete,
                 get::msgraph_contact_folder_get,
                 list::{
-                    MsgraphContactFoldersListParams, MsgraphContactFoldersListResponse,
-                    msgraph_contact_folders_list,
+                    MsgraphContactFolderListParams, MsgraphContactFolderListResponse,
+                    msgraph_contact_folder_list,
                 },
                 permanent_delete::msgraph_contact_folder_permanent_delete,
                 update::msgraph_contact_folder_update,
@@ -81,12 +86,12 @@ use crate::v1::{
                 create::msgraph_contact_create,
                 delete::msgraph_contact_delete,
                 delta::{
-                    MsgraphContactsDeltaResponse, msgraph_contacts_delta,
-                    msgraph_contacts_delta_from_link,
+                    MsgraphContactDeltaResponse, msgraph_contact_delta,
+                    msgraph_contact_delta_from_link,
                 },
                 get::msgraph_contact_get,
                 list::{
-                    MsgraphContactsListParams, MsgraphContactsListResponse, msgraph_contacts_list,
+                    MsgraphContactListParams, MsgraphContactListResponse, msgraph_contact_list,
                 },
                 update::msgraph_contact_update,
             },
@@ -96,28 +101,27 @@ use crate::v1::{
                 create::msgraph_event_create,
                 delete::msgraph_event_delete,
                 delta::{
-                    MsgraphEventsDeltaResponse, msgraph_events_delta,
-                    msgraph_events_delta_from_link,
+                    MsgraphEventDeltaResponse, msgraph_event_delta, msgraph_event_delta_from_link,
                 },
                 get::msgraph_event_get,
-                instances::msgraph_event_instances,
+                instances::msgraph_event_instance_list,
                 list::{
-                    MsgraphEventsListParams, MsgraphEventsListResponse, msgraph_events_list,
-                    msgraph_events_list_from_link,
+                    MsgraphEventListParams, MsgraphEventListResponse, msgraph_event_list,
+                    msgraph_event_list_from_link,
                 },
                 update::msgraph_event_update,
             },
             get::msgraph_user_get,
             mail_folders::{
                 MsgraphMailFolder,
-                child_folders::msgraph_mail_child_folders_list,
+                child_folders::msgraph_mail_child_folder_list,
                 copy::msgraph_mail_folder_copy,
                 create::msgraph_mail_folder_create,
                 delete::msgraph_mail_folder_delete,
                 get::msgraph_mail_folder_get,
                 list::{
-                    MsgraphMailFoldersListParams, MsgraphMailFoldersListResponse,
-                    msgraph_mail_folders_list,
+                    MsgraphMailFolderListParams, MsgraphMailFolderListResponse,
+                    msgraph_mail_folder_list,
                 },
                 r#move::msgraph_mail_folder_move,
                 permanent_delete::msgraph_mail_folder_permanent_delete,
@@ -130,21 +134,20 @@ use crate::v1::{
                     create::msgraph_attachment_create,
                     delete::msgraph_attachment_delete,
                     get_raw::msgraph_attachment_get_raw,
-                    list::{MsgraphAttachmentsListResponse, msgraph_attachments_list},
+                    list::{MsgraphAttachmentListResponse, msgraph_attachment_list},
                 },
                 copy::msgraph_message_copy,
                 create::msgraph_message_create,
                 create_mime::msgraph_message_create_mime,
                 delete::msgraph_message_delete,
                 delta::{
-                    MsgraphMessagesDeltaParams, MsgraphMessagesDeltaResponse,
-                    msgraph_messages_delta, msgraph_messages_delta_from_link,
-                    msgraph_messages_delta_with_params,
+                    MsgraphMessageDeltaParams, MsgraphMessageDeltaResponse, msgraph_message_delta,
+                    msgraph_message_delta_from_link, msgraph_message_delta_with_params,
                 },
                 get::msgraph_message_get,
                 get_raw::msgraph_message_get_raw,
                 list::{
-                    MsgraphMessagesListParams, MsgraphMessagesListResponse, msgraph_messages_list,
+                    MsgraphMessageListParams, MsgraphMessageListResponse, msgraph_message_list,
                 },
                 r#move::msgraph_message_move,
                 permanent_delete::msgraph_message_permanent_delete,
@@ -158,31 +161,31 @@ use crate::v1::{
                     create::msgraph_todo_list_create,
                     delete::msgraph_todo_list_delete,
                     delta::{
-                        MsgraphTodoListsDeltaResponse, msgraph_todo_lists_delta,
-                        msgraph_todo_lists_delta_from_link,
+                        MsgraphTodoListDeltaResponse, msgraph_todo_list_delta,
+                        msgraph_todo_list_delta_from_link,
                     },
                     get::msgraph_todo_list_get,
                     list::{
-                        MsgraphTodoListsListParams, MsgraphTodoListsListResponse,
-                        msgraph_todo_lists_list, msgraph_todo_lists_list_from_link,
+                        MsgraphTodoListListParams, MsgraphTodoListListResponse,
+                        msgraph_todo_list_list, msgraph_todo_list_list_from_link,
                     },
                     update::msgraph_todo_list_update,
                 },
                 tasks::{
                     MsgraphTodoTask,
                     checklist_items::list::{
-                        MsgraphChecklistItemsListResponse, msgraph_checklist_items_list,
+                        MsgraphChecklistItemListResponse, msgraph_checklist_item_list,
                     },
                     create::msgraph_todo_task_create,
                     delete::msgraph_todo_task_delete,
                     delta::{
-                        MsgraphTodoTasksDeltaResponse, msgraph_todo_tasks_delta,
-                        msgraph_todo_tasks_delta_from_link,
+                        MsgraphTodoTaskDeltaResponse, msgraph_todo_task_delta,
+                        msgraph_todo_task_delta_from_link,
                     },
                     get::msgraph_todo_task_get,
                     list::{
-                        MsgraphTodoTasksListParams, MsgraphTodoTasksListResponse,
-                        msgraph_todo_tasks_list, msgraph_todo_tasks_list_from_link,
+                        MsgraphTodoTaskListParams, MsgraphTodoTaskListResponse,
+                        msgraph_todo_task_list, msgraph_todo_task_list_from_link,
                     },
                     update::msgraph_todo_task_update,
                 },
@@ -196,8 +199,10 @@ use crate::v1::{
 pub const IO: Io<Http> = Io::new();
 
 /// How long a read of [`MsgraphClientStd`] waits for Graph, by default:
-/// 30 s, what the stream of the client waited before.
-pub const MSGRAPH_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// 60 s, as every std client of the family.
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub const MSGRAPH_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Errors returned by the client surfaces.
 #[derive(Debug, Error)]
@@ -217,14 +222,6 @@ pub enum MsgraphClientError {
 }
 
 impl MsgraphClientError {
-    /// The coroutine error, `None` for a transport failure.
-    pub fn send_error(&self) -> Option<&MsgraphSendError> {
-        match self {
-            Self::Send(err) => Some(err),
-            Self::Transport(_) => None,
-        }
-    }
-
     /// The HTTP exchange failure this error comes from, if any, whatever
     /// the operation: the connection could not be opened
     /// ([`HttpSendError::Connect`], no byte of the request written), was
@@ -239,27 +236,14 @@ impl MsgraphClientError {
     /// `https`, a URL with no host, a head that cannot be serialised),
     /// which fails the same way when sent again.
     ///
-    /// It walks the source chain, so that a caller tells a network failure
-    /// from a refusal without matching every variant.
+    /// It walks the source chain with io-http's [`http_send_error`], so
+    /// that a caller tells a network failure from a refusal without
+    /// matching every variant.
     pub fn http_send_error(&self) -> Option<&HttpSendError> {
-        let mut cur: Option<&(dyn core::error::Error + 'static)> = match self {
-            Self::Send(err) => return err.http_send_error(),
-            Self::Transport(err) => Some(err.as_ref()),
-        };
-
-        while let Some(err) = cur {
-            if let Some(err) = err.downcast_ref::<HttpSendError>() {
-                return (!err.is_refused()).then_some(err);
-            }
-
-            if let Some(HttpClientError::Send(err)) = err.downcast_ref::<HttpClientError>() {
-                return (!err.is_refused()).then_some(err);
-            }
-
-            cur = err.source();
+        match self {
+            Self::Transport(err) => http_send_error(err.as_ref()),
+            err => http_send_error(err),
         }
-
-        None
     }
 }
 
@@ -272,7 +256,7 @@ impl MsgraphClientError {
 /// and expanded twice.
 ///
 /// The invocation opens with `|auth, user|`, the names its coroutine
-/// expressions give the bearer credential and the mailbox owner: each
+/// expressions give the credential and the mailbox owner: each
 /// generated body clones them out of the client first (see
 /// [`MsgraphClient::context`]), so that the coroutine borrows nothing of
 /// the client `run` takes mutably.
@@ -290,20 +274,50 @@ macro_rules! msgraph_client_methods {
         /// the credential and mailbox owner accessors, and inherit every
         /// operation.
         ///
-        /// [`MsgraphClientStd`] implements it over pimalaya-stream's
-        /// `NetHost`; a caller whose transport is its own (an application
-        /// host, a platform HTTP stack, an in-memory test double)
-        /// implements the same few methods, answering `HttpSend`, and gets
-        /// the rest.
+        /// [`MsgraphClientStd`] (`std` feature) implements it over
+        /// io-http's `HttpClientStd`; a caller whose transport is its own
+        /// (an application host, a platform HTTP stack, an in-memory test
+        /// double) implements the same few methods, answering
+        /// [`HttpSend`], and gets the rest.
         ///
         /// [`run`] takes any future, as io-free pumps them: a coroutine of
         /// another vocabulary, or a future that is no coroutine at all,
         /// compiles and panics at its first resume. The operations below
         /// run over [`Http`].
         ///
+        /// The host stamps the network profile: an operation asks with the
+        /// default [`NetProfile`], and a host serving several backends sets
+        /// the profile of the one whose coroutine it runs on each request
+        /// before answering it ([`HttpYield::set_profile`]).
+        ///
+        /// The coroutines read with no deadline of their own: [`run`]
+        /// bounds each read, as [`MsgraphClientStd`] does with the
+        /// `read_timeout` of its `HttpClientStd`, or a server gone silent
+        /// blocks the run for ever.
+        ///
+        /// A host hands a 3xx response back unchanged and never follows it
+        /// itself: every request carries the `Authorization` of
+        /// [`Self::http_auth`], which following would send to an origin
+        /// the coroutine never chose. A platform stack following redirects
+        /// by default must have that turned off. No operation below
+        /// follows a redirect: a 3xx fails it with
+        /// `MsgraphSendError::UnexpectedRedirect`. A coroutine for which a
+        /// redirect belongs to the protocol would ask
+        /// [`HttpRedirectDecide`] first, which the host answers to decide;
+        /// Graph has none.
+        ///
+        /// The operations return [`MsgraphSendOutput`], the response with
+        /// its headers, which carry what Graph tells a caller to do next
+        /// (`Retry-After` on a throttled request, the `request-id` to
+        /// quote).
+        ///
         /// The trait is not dyn-compatible, because [`run`] is generic.
         ///
         /// [`run`]: Self::run
+        /// [`HttpSend`]: io_http::coroutine::HttpSend
+        /// [`HttpRedirectDecide`]: io_http::coroutine::HttpRedirectDecide
+        /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
+        /// [`NetProfile`]: io_free::net::NetProfile
         pub trait MsgraphClient {
             /// Runs a coroutine over [`Http`] to completion, answering its
             /// requests against the transport.
@@ -312,8 +326,9 @@ macro_rules! msgraph_client_methods {
                 F: Future<Output = Result<T, E>>,
                 MsgraphClientError: From<E>;
 
-            /// The bearer credential every request carries.
-            fn http_auth(&self) -> &HttpAuthBearer;
+            /// The `Authorization` header value every request carries,
+            /// `Bearer` and the token.
+            fn http_auth(&self) -> &SecretString;
 
             /// The mailbox owner the operations address: `me`, a user id
             /// or a principal name.
@@ -321,13 +336,13 @@ macro_rules! msgraph_client_methods {
 
             /// A copy of the credential and of the mailbox owner, for a
             /// coroutine to borrow while [`Self::run`] borrows the client.
-            fn context(&self) -> (HttpAuthBearer, String) {
+            fn context(&self) -> (SecretString, String) {
                 (self.http_auth().clone(), self.user_id().to_string())
             }
 
             /// Sends an arbitrary request built with [`MsgraphRequest`] and
             /// parses its JSON response into `T` ([`msgraph_send`]).
-            fn send<T: DeserializeOwned>(
+            fn raw<T: DeserializeOwned>(
                 &mut self,
                 request: MsgraphRequest,
             ) -> Result<MsgraphSendOutput<T>, MsgraphClientError> {
@@ -377,7 +392,13 @@ macro_rules! msgraph_client_methods {
         /// a value, and requiring `Send` there would exclude a client built
         /// on a thread-affine handle.
         ///
+        /// What [`MsgraphClient`] says of the profile, of the read deadline
+        /// and of redirects holds here: a host stamps the profile
+        /// ([`HttpYield::set_profile`]), bounds each read, and hands a 3xx
+        /// response back unchanged, never following it.
+        ///
         /// [`run`]: Self::run
+        /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
         pub trait MsgraphClientAsync: Send {
             /// Runs a coroutine over [`Http`] to completion, answering its
             /// requests against the transport.
@@ -391,8 +412,9 @@ macro_rules! msgraph_client_methods {
                 E: Send,
                 MsgraphClientError: From<E>;
 
-            /// The bearer credential every request carries.
-            fn http_auth(&self) -> &HttpAuthBearer;
+            /// The `Authorization` header value every request carries,
+            /// `Bearer` and the token.
+            fn http_auth(&self) -> &SecretString;
 
             /// The mailbox owner the operations address: `me`, a user id
             /// or a principal name.
@@ -400,13 +422,13 @@ macro_rules! msgraph_client_methods {
 
             /// A copy of the credential and of the mailbox owner, for a
             /// coroutine to borrow while [`Self::run`] borrows the client.
-            fn context(&self) -> (HttpAuthBearer, String) {
+            fn context(&self) -> (SecretString, String) {
                 (self.http_auth().clone(), self.user_id().to_string())
             }
 
             /// Sends an arbitrary request built with [`MsgraphRequest`] and
             /// parses its JSON response into `T` ([`msgraph_send`]).
-            fn send<T: DeserializeOwned + Send>(
+            fn raw<T: DeserializeOwned + Send>(
                 &mut self,
                 request: MsgraphRequest,
             ) -> impl Future<Output = Result<MsgraphSendOutput<T>, MsgraphClientError>> + Send
@@ -470,11 +492,11 @@ msgraph_client_methods! {
     }
 
     /// Lists the mail folders of the mailbox
-    /// ([`msgraph_mail_folders_list`]).
-    fn mail_folders_list(
-        params: &MsgraphMailFoldersListParams<'_>,
-    ) -> MsgraphMailFoldersListResponse {
-        msgraph_mail_folders_list(IO, auth, user, params)
+    /// ([`msgraph_mail_folder_list`]).
+    fn mail_folder_list(
+        params: &MsgraphMailFolderListParams<'_>,
+    ) -> MsgraphMailFolderListResponse {
+        msgraph_mail_folder_list(IO, auth, user, params)
     }
 
     /// Gets a mail folder by id ([`msgraph_mail_folder_get`]).
@@ -516,20 +538,20 @@ msgraph_client_methods! {
     }
 
     /// Lists the child folders of a mail folder
-    /// ([`msgraph_mail_child_folders_list`]).
-    fn mail_child_folders_list(
+    /// ([`msgraph_mail_child_folder_list`]).
+    fn mail_child_folder_list(
         id: &str,
-        params: &MsgraphMailFoldersListParams<'_>,
-    ) -> MsgraphMailFoldersListResponse {
-        msgraph_mail_child_folders_list(IO, auth, user, id, params)
+        params: &MsgraphMailFolderListParams<'_>,
+    ) -> MsgraphMailFolderListResponse {
+        msgraph_mail_child_folder_list(IO, auth, user, id, params)
     }
 
     /// Lists the contact folders of the mailbox
-    /// ([`msgraph_contact_folders_list`]).
-    fn contact_folders_list(
-        params: &MsgraphContactFoldersListParams<'_>,
-    ) -> MsgraphContactFoldersListResponse {
-        msgraph_contact_folders_list(IO, auth, user, params)
+    /// ([`msgraph_contact_folder_list`]).
+    fn contact_folder_list(
+        params: &MsgraphContactFolderListParams<'_>,
+    ) -> MsgraphContactFolderListResponse {
+        msgraph_contact_folder_list(IO, auth, user, params)
     }
 
     /// Gets a contact folder by id ([`msgraph_contact_folder_get`]).
@@ -559,21 +581,21 @@ msgraph_client_methods! {
     }
 
     /// Lists the child folders of a contact folder
-    /// ([`msgraph_contact_child_folders_list`]).
-    fn contact_child_folders_list(
+    /// ([`msgraph_contact_child_folder_list`]).
+    fn contact_child_folder_list(
         id: &str,
-        params: &MsgraphContactFoldersListParams<'_>,
-    ) -> MsgraphContactFoldersListResponse {
-        msgraph_contact_child_folders_list(IO, auth, user, id, params)
+        params: &MsgraphContactFolderListParams<'_>,
+    ) -> MsgraphContactFolderListResponse {
+        msgraph_contact_child_folder_list(IO, auth, user, id, params)
     }
 
     /// Lists the contacts of the default Contacts folder, or of the given
-    /// contact folder ([`msgraph_contacts_list`]).
-    fn contacts_list(
+    /// contact folder ([`msgraph_contact_list`]).
+    fn contact_list(
         folder: Option<&str>,
-        params: &MsgraphContactsListParams<'_>,
-    ) -> MsgraphContactsListResponse {
-        msgraph_contacts_list(IO, auth, user, folder, params, None)
+        params: &MsgraphContactListParams<'_>,
+    ) -> MsgraphContactListResponse {
+        msgraph_contact_list(IO, auth, user, folder, params, None)
     }
 
     /// Gets a contact by id, optionally expanding the given relations
@@ -599,42 +621,42 @@ msgraph_client_methods! {
     }
 
     /// Starts a contacts delta round over the default Contacts folder, or
-    /// over the given contact folder ([`msgraph_contacts_delta`]).
-    fn contacts_delta(folder: Option<&str>, select: Option<&str>) -> MsgraphContactsDeltaResponse {
-        msgraph_contacts_delta(IO, auth, user, folder, select, None)
+    /// over the given contact folder ([`msgraph_contact_delta`]).
+    fn contact_delta(folder: Option<&str>, select: Option<&str>) -> MsgraphContactDeltaResponse {
+        msgraph_contact_delta(IO, auth, user, folder, select, None)
     }
 
     /// Continues a contacts delta round from an `@odata.nextLink`, or
     /// starts the next round from a saved `@odata.deltaLink`
-    /// ([`msgraph_contacts_delta_from_link`]).
-    fn contacts_delta_from_link(link: &str) -> MsgraphContactsDeltaResponse {
-        msgraph_contacts_delta_from_link(IO, auth, link, None)
+    /// ([`msgraph_contact_delta_from_link`]).
+    fn contact_delta_from_link(link: &str) -> MsgraphContactDeltaResponse {
+        msgraph_contact_delta_from_link(IO, auth, link, None)
     }
 
     /// Starts a contacts delta round like
-    /// [`contacts_delta`](Self::contacts_delta), asking for at most
+    /// [`contact_delta`](Self::contact_delta), asking for at most
     /// `max_page_size` contacts per page when given.
-    fn contacts_delta_with_page_size(
+    fn contact_delta_with_page_size(
         folder: Option<&str>,
         select: Option<&str>,
         max_page_size: Option<u32>,
-    ) -> MsgraphContactsDeltaResponse {
-        msgraph_contacts_delta(IO, auth, user, folder, select, max_page_size)
+    ) -> MsgraphContactDeltaResponse {
+        msgraph_contact_delta(IO, auth, user, folder, select, max_page_size)
     }
 
     /// Follows a contacts delta link like
-    /// [`contacts_delta_from_link`](Self::contacts_delta_from_link),
+    /// [`contact_delta_from_link`](Self::contact_delta_from_link),
     /// asking for at most `max_page_size` items per page when given.
-    fn contacts_delta_from_link_with_page_size(
+    fn contact_delta_from_link_with_page_size(
         link: &str,
         max_page_size: Option<u32>,
-    ) -> MsgraphContactsDeltaResponse {
-        msgraph_contacts_delta_from_link(IO, auth, link, max_page_size)
+    ) -> MsgraphContactDeltaResponse {
+        msgraph_contact_delta_from_link(IO, auth, link, max_page_size)
     }
 
-    /// Lists the user's calendars ([`msgraph_calendars_list`]).
-    fn calendars_list(params: &MsgraphCalendarsListParams<'_>) -> MsgraphCalendarsListResponse {
-        msgraph_calendars_list(IO, auth, user, params)
+    /// Lists the user's calendars ([`msgraph_calendar_list`]).
+    fn calendar_list(params: &MsgraphCalendarListParams<'_>) -> MsgraphCalendarListResponse {
+        msgraph_calendar_list(IO, auth, user, params)
     }
 
     /// Gets the calendar `id` ([`msgraph_calendar_get`]).
@@ -664,18 +686,18 @@ msgraph_client_methods! {
     }
 
     /// Lists the lone events and series masters of a calendar, the default
-    /// one when `calendar` is `None` ([`msgraph_events_list`]).
-    fn events_list(
+    /// one when `calendar` is `None` ([`msgraph_event_list`]).
+    fn event_list(
         calendar: Option<&str>,
-        params: &MsgraphEventsListParams<'_>,
-    ) -> MsgraphEventsListResponse {
-        msgraph_events_list(IO, auth, user, calendar, params, None)
+        params: &MsgraphEventListParams<'_>,
+    ) -> MsgraphEventListResponse {
+        msgraph_event_list(IO, auth, user, calendar, params, None)
     }
 
     /// Continues an events listing from an `@odata.nextLink`
-    /// ([`msgraph_events_list_from_link`]).
-    fn events_list_from_link(link: &str) -> MsgraphEventsListResponse {
-        msgraph_events_list_from_link(IO, auth, link, None)
+    /// ([`msgraph_event_list_from_link`]).
+    fn event_list_from_link(link: &str) -> MsgraphEventListResponse {
+        msgraph_event_list_from_link(IO, auth, link, None)
     }
 
     /// Gets the event `id`, selecting `select` and expanding `expand` when
@@ -702,14 +724,14 @@ msgraph_client_methods! {
     }
 
     /// Lists the instances of the series master `id` within a window
-    /// ([`msgraph_event_instances`]).
-    fn event_instances(
+    /// ([`msgraph_event_instance_list`]).
+    fn event_instance_list(
         id: &str,
         start: &str,
         end: &str,
-        params: &MsgraphEventsListParams<'_>,
-    ) -> MsgraphEventsListResponse {
-        msgraph_event_instances(IO, auth, user, id, start, end, params)
+        params: &MsgraphEventListParams<'_>,
+    ) -> MsgraphEventListResponse {
+        msgraph_event_instance_list(IO, auth, user, id, start, end, params)
     }
 
     /// Lists a calendar view, every event expanded within a window
@@ -718,54 +740,54 @@ msgraph_client_methods! {
         calendar: Option<&str>,
         start: &str,
         end: &str,
-        params: &MsgraphEventsListParams<'_>,
-    ) -> MsgraphEventsListResponse {
+        params: &MsgraphEventListParams<'_>,
+    ) -> MsgraphEventListResponse {
         msgraph_calendar_view(IO, auth, user, calendar, start, end, params)
     }
 
     /// Starts a calendar view delta round over a window
-    /// ([`msgraph_events_delta`]).
-    fn events_delta(calendar: Option<&str>, start: &str, end: &str) -> MsgraphEventsDeltaResponse {
-        msgraph_events_delta(IO, auth, user, calendar, start, end, None)
+    /// ([`msgraph_event_delta`]).
+    fn event_delta(calendar: Option<&str>, start: &str, end: &str) -> MsgraphEventDeltaResponse {
+        msgraph_event_delta(IO, auth, user, calendar, start, end, None)
     }
 
     /// Continues or restarts a calendar view delta round from a link
-    /// ([`msgraph_events_delta_from_link`]).
-    fn events_delta_from_link(link: &str) -> MsgraphEventsDeltaResponse {
-        msgraph_events_delta_from_link(IO, auth, link, None)
+    /// ([`msgraph_event_delta_from_link`]).
+    fn event_delta_from_link(link: &str) -> MsgraphEventDeltaResponse {
+        msgraph_event_delta_from_link(IO, auth, link, None)
     }
 
     /// Starts a calendar view delta round like
-    /// [`events_delta`](Self::events_delta), asking for at most
+    /// [`event_delta`](Self::event_delta), asking for at most
     /// `max_page_size` events per page when given.
-    fn events_delta_with_page_size(
+    fn event_delta_with_page_size(
         calendar: Option<&str>,
         start: &str,
         end: &str,
         max_page_size: Option<u32>,
-    ) -> MsgraphEventsDeltaResponse {
-        msgraph_events_delta(IO, auth, user, calendar, start, end, max_page_size)
+    ) -> MsgraphEventDeltaResponse {
+        msgraph_event_delta(IO, auth, user, calendar, start, end, max_page_size)
     }
 
     /// Follows a calendar view delta link like
-    /// [`events_delta_from_link`](Self::events_delta_from_link), asking
+    /// [`event_delta_from_link`](Self::event_delta_from_link), asking
     /// for at most `max_page_size` items per page when given.
-    fn events_delta_from_link_with_page_size(
+    fn event_delta_from_link_with_page_size(
         link: &str,
         max_page_size: Option<u32>,
-    ) -> MsgraphEventsDeltaResponse {
-        msgraph_events_delta_from_link(IO, auth, link, max_page_size)
+    ) -> MsgraphEventDeltaResponse {
+        msgraph_event_delta_from_link(IO, auth, link, max_page_size)
     }
 
-    /// Lists the user's To Do task lists ([`msgraph_todo_lists_list`]).
-    fn todo_lists_list(params: &MsgraphTodoListsListParams<'_>) -> MsgraphTodoListsListResponse {
-        msgraph_todo_lists_list(IO, auth, user, params)
+    /// Lists the user's To Do task lists ([`msgraph_todo_list_list`]).
+    fn todo_list_list(params: &MsgraphTodoListListParams<'_>) -> MsgraphTodoListListResponse {
+        msgraph_todo_list_list(IO, auth, user, params)
     }
 
     /// Continues a task lists listing from an `@odata.nextLink`
-    /// ([`msgraph_todo_lists_list_from_link`]).
-    fn todo_lists_list_from_link(link: &str) -> MsgraphTodoListsListResponse {
-        msgraph_todo_lists_list_from_link(IO, auth, link)
+    /// ([`msgraph_todo_list_list_from_link`]).
+    fn todo_list_list_from_link(link: &str) -> MsgraphTodoListListResponse {
+        msgraph_todo_list_list_from_link(IO, auth, link)
     }
 
     /// Gets the task list `id` ([`msgraph_todo_list_get`]).
@@ -789,30 +811,30 @@ msgraph_client_methods! {
         msgraph_todo_list_delete(IO, auth, user, id)
     }
 
-    /// Starts a task lists delta round ([`msgraph_todo_lists_delta`]).
-    fn todo_lists_delta() -> MsgraphTodoListsDeltaResponse {
-        msgraph_todo_lists_delta(IO, auth, user, None)
+    /// Starts a task lists delta round ([`msgraph_todo_list_delta`]).
+    fn todo_list_delta() -> MsgraphTodoListDeltaResponse {
+        msgraph_todo_list_delta(IO, auth, user, None)
     }
 
     /// Continues or restarts a task lists delta round from a link
-    /// ([`msgraph_todo_lists_delta_from_link`]).
-    fn todo_lists_delta_from_link(link: &str) -> MsgraphTodoListsDeltaResponse {
-        msgraph_todo_lists_delta_from_link(IO, auth, link, None)
+    /// ([`msgraph_todo_list_delta_from_link`]).
+    fn todo_list_delta_from_link(link: &str) -> MsgraphTodoListDeltaResponse {
+        msgraph_todo_list_delta_from_link(IO, auth, link, None)
     }
 
     /// Lists the tasks of the list `list_id`
-    /// ([`msgraph_todo_tasks_list`]).
-    fn todo_tasks_list(
+    /// ([`msgraph_todo_task_list`]).
+    fn todo_task_list(
         list_id: &str,
-        params: &MsgraphTodoTasksListParams<'_>,
-    ) -> MsgraphTodoTasksListResponse {
-        msgraph_todo_tasks_list(IO, auth, user, list_id, params, None)
+        params: &MsgraphTodoTaskListParams<'_>,
+    ) -> MsgraphTodoTaskListResponse {
+        msgraph_todo_task_list(IO, auth, user, list_id, params, None)
     }
 
     /// Continues a tasks listing from an `@odata.nextLink`
-    /// ([`msgraph_todo_tasks_list_from_link`]).
-    fn todo_tasks_list_from_link(link: &str) -> MsgraphTodoTasksListResponse {
-        msgraph_todo_tasks_list_from_link(IO, auth, link, None)
+    /// ([`msgraph_todo_task_list_from_link`]).
+    fn todo_task_list_from_link(link: &str) -> MsgraphTodoTaskListResponse {
+        msgraph_todo_task_list_from_link(IO, auth, link, None)
     }
 
     /// Gets the task `id` of the list `list_id`, selecting `select` and
@@ -844,30 +866,30 @@ msgraph_client_methods! {
     }
 
     /// Starts a delta round over the tasks of the list `list_id`, trimmed
-    /// to `select` when given ([`msgraph_todo_tasks_delta`]).
-    fn todo_tasks_delta(list_id: &str, select: Option<&str>) -> MsgraphTodoTasksDeltaResponse {
-        msgraph_todo_tasks_delta(IO, auth, user, list_id, select, None)
+    /// to `select` when given ([`msgraph_todo_task_delta`]).
+    fn todo_task_delta(list_id: &str, select: Option<&str>) -> MsgraphTodoTaskDeltaResponse {
+        msgraph_todo_task_delta(IO, auth, user, list_id, select, None)
     }
 
     /// Continues or restarts a tasks delta round from a link
-    /// ([`msgraph_todo_tasks_delta_from_link`]).
-    fn todo_tasks_delta_from_link(link: &str) -> MsgraphTodoTasksDeltaResponse {
-        msgraph_todo_tasks_delta_from_link(IO, auth, link, None)
+    /// ([`msgraph_todo_task_delta_from_link`]).
+    fn todo_task_delta_from_link(link: &str) -> MsgraphTodoTaskDeltaResponse {
+        msgraph_todo_task_delta_from_link(IO, auth, link, None)
     }
 
     /// Lists the checklist items of the task `task_id` of the list
-    /// `list_id` ([`msgraph_checklist_items_list`]).
-    fn checklist_items_list(list_id: &str, task_id: &str) -> MsgraphChecklistItemsListResponse {
-        msgraph_checklist_items_list(IO, auth, user, list_id, task_id)
+    /// `list_id` ([`msgraph_checklist_item_list`]).
+    fn checklist_item_list(list_id: &str, task_id: &str) -> MsgraphChecklistItemListResponse {
+        msgraph_checklist_item_list(IO, auth, user, list_id, task_id)
     }
 
     /// Lists the messages of the whole mailbox, or of the given mail
-    /// folder ([`msgraph_messages_list`]).
-    fn messages_list(
+    /// folder ([`msgraph_message_list`]).
+    fn message_list(
         folder: Option<&str>,
-        params: &MsgraphMessagesListParams<'_>,
-    ) -> MsgraphMessagesListResponse {
-        msgraph_messages_list(IO, auth, user, folder, params, None)
+        params: &MsgraphMessageListParams<'_>,
+    ) -> MsgraphMessageListResponse {
+        msgraph_message_list(IO, auth, user, folder, params, None)
     }
 
     /// Gets the message `id`, selecting `select` and expanding `expand`
@@ -924,35 +946,35 @@ msgraph_client_methods! {
     }
 
     /// Starts a messages delta round over the whole mailbox, or over the
-    /// given mail folder ([`msgraph_messages_delta`]).
-    fn messages_delta(folder: Option<&str>, select: Option<&str>) -> MsgraphMessagesDeltaResponse {
-        msgraph_messages_delta(IO, auth, user, folder, select, None)
+    /// given mail folder ([`msgraph_message_delta`]).
+    fn message_delta(folder: Option<&str>, select: Option<&str>) -> MsgraphMessageDeltaResponse {
+        msgraph_message_delta(IO, auth, user, folder, select, None)
     }
 
     /// Continues a messages delta round from an `@odata.nextLink`, or
     /// starts the next round from a saved `@odata.deltaLink`
-    /// ([`msgraph_messages_delta_from_link`]).
-    fn messages_delta_from_link(link: &str) -> MsgraphMessagesDeltaResponse {
-        msgraph_messages_delta_from_link(IO, auth, link, None)
+    /// ([`msgraph_message_delta_from_link`]).
+    fn message_delta_from_link(link: &str) -> MsgraphMessageDeltaResponse {
+        msgraph_message_delta_from_link(IO, auth, link, None)
     }
 
     /// Starts a messages delta round with the OData options and page size
-    /// of `params` ([`msgraph_messages_delta_with_params`]).
-    fn messages_delta_with_params(
+    /// of `params` ([`msgraph_message_delta_with_params`]).
+    fn message_delta_with_params(
         folder: Option<&str>,
-        params: &MsgraphMessagesDeltaParams<'_>,
-    ) -> MsgraphMessagesDeltaResponse {
-        msgraph_messages_delta_with_params(IO, auth, user, folder, params)
+        params: &MsgraphMessageDeltaParams<'_>,
+    ) -> MsgraphMessageDeltaResponse {
+        msgraph_message_delta_with_params(IO, auth, user, folder, params)
     }
 
     /// Follows a messages delta link like
-    /// [`messages_delta_from_link`](Self::messages_delta_from_link),
+    /// [`message_delta_from_link`](Self::message_delta_from_link),
     /// asking for at most `max_page_size` messages per page when given.
-    fn messages_delta_from_link_with_page_size(
+    fn message_delta_from_link_with_page_size(
         link: &str,
         max_page_size: Option<u32>,
-    ) -> MsgraphMessagesDeltaResponse {
-        msgraph_messages_delta_from_link(IO, auth, link, max_page_size)
+    ) -> MsgraphMessageDeltaResponse {
+        msgraph_message_delta_from_link(IO, auth, link, max_page_size)
     }
 
     /// Creates a file attachment on a message
@@ -966,9 +988,9 @@ msgraph_client_methods! {
         msgraph_attachment_create(IO, auth, user, message_id, name, content, content_type)
     }
 
-    /// Lists the attachments of a message ([`msgraph_attachments_list`]).
-    fn attachments_list(message_id: &str) -> MsgraphAttachmentsListResponse {
-        msgraph_attachments_list(IO, auth, user, message_id)
+    /// Lists the attachments of a message ([`msgraph_attachment_list`]).
+    fn attachment_list(message_id: &str) -> MsgraphAttachmentListResponse {
+        msgraph_attachment_list(IO, auth, user, message_id)
     }
 
     /// Gets the raw content of an attachment
@@ -1005,11 +1027,13 @@ msgraph_client_methods! {
 /// The default uses the TLS backend default, resolves the proxy from the
 /// environment, addresses `me` and waits [`MSGRAPH_READ_TIMEOUT`] for a
 /// read.
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 #[derive(Clone, Debug)]
-pub struct MsgraphClientStdConnectOptions {
-    /// How the connections to Graph are secured. ALPN comes from
-    /// `tls.rustls.alpn` (see [`MsgraphClientStd::default_alpn`]); an
-    /// empty vec skips ALPN.
+pub struct MsgraphClientStdOptions {
+    /// How the connections to Graph are secured. A non-empty
+    /// `tls.rustls.alpn` replaces the ALPN protocols offered; empty, the
+    /// default, offers [`MsgraphClientStd::default_alpn`] (`http/1.1`).
     pub tls: Tls,
     /// How the connections reach the API: [`Proxy::System`] resolves it
     /// from the environment, [`Proxy::None`] connects directly.
@@ -1018,13 +1042,14 @@ pub struct MsgraphClientStdConnectOptions {
     pub user_id: String,
     /// How long a read waits for Graph, `None` waiting for ever.
     ///
-    /// Defaults to [`MSGRAPH_READ_TIMEOUT`] (30 s): a server gone silent
+    /// Defaults to [`MSGRAPH_READ_TIMEOUT`] (60 s): a server gone silent
     /// fails the request as lost rather than blocking it. It bounds the
     /// connect, the TLS handshake and each write too.
     pub read_timeout: Option<Duration>,
 }
 
-impl Default for MsgraphClientStdConnectOptions {
+#[cfg(feature = "std")]
+impl Default for MsgraphClientStdOptions {
     fn default() -> Self {
         Self {
             tls: Tls::default(),
@@ -1041,14 +1066,18 @@ impl Default for MsgraphClientStdConnectOptions {
 ///
 /// Nothing is sent nor opened when it is built: the connection to Graph
 /// opens at the first request, and reopens whenever the server closed it.
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub struct MsgraphClientStd {
     http: HttpClientStd,
-    /// The bearer credential added to every request.
-    pub auth: HttpAuthBearer,
+    /// The `Authorization` header value added to every request, `Bearer`
+    /// and the token.
+    pub http_auth: SecretString,
     /// The mailbox owner: `me`, a user id or a principal name.
     pub user_id: String,
 }
 
+#[cfg(feature = "std")]
 impl MsgraphClient for MsgraphClientStd {
     fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MsgraphClientError>
     where
@@ -1063,8 +1092,8 @@ impl MsgraphClient for MsgraphClientStd {
         }
     }
 
-    fn http_auth(&self) -> &HttpAuthBearer {
-        &self.auth
+    fn http_auth(&self) -> &SecretString {
+        &self.http_auth
     }
 
     fn user_id(&self) -> &str {
@@ -1072,12 +1101,13 @@ impl MsgraphClient for MsgraphClientStd {
     }
 }
 
+#[cfg(feature = "std")]
 impl MsgraphClientStd {
-    /// Builds a client sending `token` as its bearer credential, its
-    /// connections opened with the TLS and the proxy of `opts` at the
-    /// first request.
-    pub fn new(token: impl ToString, opts: MsgraphClientStdConnectOptions) -> Self {
-        let MsgraphClientStdConnectOptions {
+    /// Builds a client sending `http_auth` as the `Authorization` header
+    /// value of every request (`Bearer` and the token), its connections
+    /// opened with the TLS and the proxy of `opts` at the first request.
+    pub fn new(http_auth: SecretString, opts: MsgraphClientStdOptions) -> Self {
+        let MsgraphClientStdOptions {
             tls,
             proxy,
             user_id,
@@ -1086,12 +1116,15 @@ impl MsgraphClientStd {
 
         let alpn = tls.rustls.alpn.clone();
         let mut http = HttpClientStd::new(NetHost::new(tls, proxy));
-        http.layer().alpn = alpn;
         http.read_timeout = read_timeout;
+
+        if !alpn.is_empty() {
+            http.layer().alpn = alpn;
+        }
 
         Self {
             http,
-            auth: HttpAuthBearer::new(token.to_string()),
+            http_auth,
             user_id,
         }
     }
@@ -1109,10 +1142,11 @@ impl MsgraphClientStd {
     }
 }
 
+#[cfg(feature = "std")]
 impl fmt::Debug for MsgraphClientStd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MsgraphClientStd")
-            .field("auth", &self.auth)
+            .field("http_auth", &self.http_auth)
             .field("user_id", &self.user_id)
             .finish_non_exhaustive()
     }
@@ -1128,9 +1162,9 @@ mod tests {
     use io_http::{
         client::HttpClientError,
         coroutine::{HttpOutput, HttpSendError},
-        rfc6750::bearer::HttpAuthBearer,
         rfc9110::request::HttpRequest,
     };
+    use secrecy::SecretString;
     use serde_json::Value;
 
     use crate::{
@@ -1146,7 +1180,7 @@ mod tests {
     struct Scripted {
         replies: Vec<HttpOutput<'static>>,
         requests: Vec<HttpRequest>,
-        auth: HttpAuthBearer,
+        http_auth: SecretString,
         user_id: String,
     }
 
@@ -1155,7 +1189,7 @@ mod tests {
             Self {
                 replies,
                 requests: Vec::new(),
-                auth: HttpAuthBearer::new("t"),
+                http_auth: SecretString::from("Bearer t"),
                 user_id: user_id.into(),
             }
         }
@@ -1168,13 +1202,13 @@ mod tests {
             MsgraphClientError: From<E>,
         {
             let run = script(coroutine, mem::take(&mut self.replies));
-            let sent = run.sends().into_iter().map(|ask| ask.request.clone());
+            let sent = run.requests().into_iter().cloned();
             self.requests.extend(sent);
             Ok(run.output?)
         }
 
-        fn http_auth(&self) -> &HttpAuthBearer {
-            &self.auth
+        fn http_auth(&self) -> &SecretString {
+            &self.http_auth
         }
 
         fn user_id(&self) -> &str {
@@ -1258,7 +1292,7 @@ mod tests {
 
     /// An async client whose transport is never reached.
     struct Detached {
-        auth: HttpAuthBearer,
+        http_auth: SecretString,
     }
 
     impl MsgraphClientAsync for Detached {
@@ -1274,8 +1308,8 @@ mod tests {
             Err(MsgraphClientError::Send(err))
         }
 
-        fn http_auth(&self) -> &HttpAuthBearer {
-            &self.auth
+        fn http_auth(&self) -> &SecretString {
+            &self.http_auth
         }
 
         fn user_id(&self) -> &str {
@@ -1289,18 +1323,53 @@ mod tests {
     #[test]
     fn async_operations_are_send() {
         let mut client = Detached {
-            auth: HttpAuthBearer::new("t"),
+            http_auth: SecretString::from("Bearer t"),
         };
 
         assert_send(client.me());
-        assert_send(client.messages_list(None, &Default::default()));
+        assert_send(client.message_list(None, &Default::default()));
         assert_send(client.batch(&[]));
         assert_send(client.page_get::<Value>("https://graph.microsoft.com/", None));
 
         let request = crate::v1::send::MsgraphRequest::get(
-            &HttpAuthBearer::new("t"),
+            &SecretString::from("Bearer t"),
             "https://graph.microsoft.com/v1.0/me".parse().unwrap(),
         );
-        assert_send(MsgraphClientAsync::send::<Value>(&mut client, request));
+        assert_send(MsgraphClientAsync::raw::<Value>(&mut client, request));
+    }
+
+    /// The std client offers `http/1.1` through ALPN unless the options
+    /// name protocols of their own, which replace it.
+    #[cfg(feature = "std")]
+    #[test]
+    fn std_client_offers_http11_unless_the_options_name_protocols() {
+        use alloc::string::ToString;
+
+        use crate::v1::client::{MsgraphClientStd, MsgraphClientStdOptions};
+
+        let http_auth = SecretString::from("Bearer t");
+        let mut client = MsgraphClientStd::new(http_auth.clone(), Default::default());
+        assert_eq!(client.http().layer().alpn, ["http/1.1"]);
+
+        let mut opts = MsgraphClientStdOptions::default();
+        opts.tls.rustls.alpn = vec!["h2".to_string()];
+        let mut client = MsgraphClientStd::new(http_auth, opts);
+        assert_eq!(client.http().layer().alpn, ["h2"]);
+    }
+
+    /// The `Debug` of the std client shows no credential.
+    #[cfg(feature = "std")]
+    #[test]
+    fn std_client_debug_hides_its_credential() {
+        use alloc::format;
+
+        use crate::v1::client::MsgraphClientStd;
+
+        let http_auth = SecretString::from("Bearer s3cr3t");
+        let client = MsgraphClientStd::new(http_auth, Default::default());
+        let debug = format!("{client:?}");
+
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains("\"me\""), "{debug}");
     }
 }

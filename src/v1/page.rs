@@ -9,15 +9,16 @@ use core::fmt;
 use alloc::{format, string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
+use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::v1::send::{
-    MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, MsgraphUrlLog,
-    msgraph_send,
+    MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
 };
 
 /// One page of a collection: its items and the OData links to what
@@ -54,8 +55,8 @@ impl<T: fmt::Debug> fmt::Debug for MsgraphPage<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MsgraphPage")
             .field("value", &self.value)
-            .field("next_link", &self.next_link.as_deref().map(MsgraphUrlLog))
-            .field("delta_link", &self.delta_link.as_deref().map(MsgraphUrlLog))
+            .field("next_link", &self.next_link.as_deref().map(HttpUrlLog))
+            .field("delta_link", &self.delta_link.as_deref().map(HttpUrlLog))
             .field("count", &self.count)
             .finish()
     }
@@ -83,7 +84,7 @@ impl<T> Default for MsgraphPage<T> {
 /// [`MsgraphSendError::InvalidRequest`], nothing asked.
 pub async fn msgraph_page_get<V, T>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     link: &str,
     max_page_size: Option<u32>,
 ) -> Result<MsgraphSendOutput<MsgraphPage<T>>, MsgraphSendError>
@@ -92,9 +93,9 @@ where
     T: DeserializeOwned,
 {
     debug!("get microsoft graph page");
-    trace!("link: {}", MsgraphUrlLog(link));
+    trace!("link: {}", HttpUrlLog(link));
 
-    let request = MsgraphRequest::get(auth, link_url(link)?).max_page_size_opt(max_page_size);
+    let request = MsgraphRequest::get(http_auth, link_url(link)?).max_page_size_opt(max_page_size);
     let out: MsgraphSendOutput<MsgraphPage<T>> = msgraph_send(io, request).await?;
 
     debug!("page received");

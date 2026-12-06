@@ -11,10 +11,9 @@
 use alloc::{format, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{
-    coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer, rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN,
-};
+use io_http::{coroutine::HttpSend, rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN};
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::send::{
@@ -26,7 +25,7 @@ use crate::v1::send::{
 /// `id`.
 pub async fn msgraph_message_get_raw<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     id: &str,
 ) -> Result<MsgraphSendOutput<Vec<u8>>, MsgraphSendError> {
@@ -37,7 +36,7 @@ pub async fn msgraph_message_get_raw<V: Yields<HttpSend>>(
     let url = Url::parse(MSGRAPH_API_BASE)?
         .join(&format!("{user}/messages/{}/$value", path_segment(id)?))?;
 
-    let request = MsgraphRequest::get_bytes(auth, url);
+    let request = MsgraphRequest::get_bytes(http_auth, url);
     let out = msgraph_send_bytes(io, request, HTTP_DEFAULT_MAX_BODY_LEN).await?;
 
     debug!("message raw retrieved");

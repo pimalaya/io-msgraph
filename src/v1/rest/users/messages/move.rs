@@ -7,8 +7,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
@@ -32,7 +33,7 @@ struct MsgraphMessageMoveRequest<'a> {
 /// such as `archive`).
 pub async fn msgraph_message_move<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     id: &str,
     destination: &str,
@@ -47,7 +48,7 @@ pub async fn msgraph_message_move<V: Yields<HttpSend>>(
     let body = MsgraphMessageMoveRequest {
         destination_id: destination,
     };
-    let request = MsgraphRequest::post_json(auth, url, &body)?;
+    let request = MsgraphRequest::post_json(http_auth, url, &body)?;
 
     let out = msgraph_send(io, request).await?;
     debug!("message moved");

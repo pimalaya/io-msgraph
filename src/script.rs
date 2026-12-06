@@ -1,17 +1,19 @@
-//! A scripted host for unit tests: each `HttpSend` the coroutine asks is
-//! answered with the next canned reply, and kept for the test to look at.
+//! A scripted host for unit tests, of the shape every HTTP crate of the
+//! family shares: each HTTP request the coroutine asks is answered with
+//! the next canned reply, of the same kind, and kept for the test to look
+//! at.
 
 use core::{future::Future, pin::pin};
 
-use alloc::{string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 
 use io_free::{
     buffer::ReadBuffer,
     pump::{Pump, PumpState},
 };
 use io_http::{
-    coroutine::{Http, HttpOutput, HttpSendError, HttpSendParams, HttpYield},
-    rfc9110::{response::HttpResponse, status::HttpStatusCode},
+    coroutine::{Http, HttpOutput, HttpSendError, HttpYield},
+    rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
 };
 
 /// What a scripted run gave.
@@ -23,31 +25,53 @@ pub(crate) struct Run<T> {
 }
 
 impl<T> Run<T> {
-    /// The parameters of every `HttpSend` asked, in order.
-    pub fn sends(&self) -> Vec<&HttpSendParams> {
+    /// The requests sent with `HttpSend` or `HttpStreamOpen`, in order.
+    pub fn requests(&self) -> Vec<&HttpRequest> {
         self.asked
             .iter()
             .filter_map(|ask| match ask {
-                HttpYield::Send(params) => Some(params),
+                HttpYield::Send(params) | HttpYield::StreamOpen(params) => Some(&params.request),
                 _ => None,
             })
             .collect()
     }
 }
 
-/// Runs `coroutine` against `replies`, then checks every reply was asked.
+/// Runs `coroutine` against `replies`, each request answered with the next
+/// reply, of its kind, then checks every reply was asked.
+///
+/// A `RedirectDecide` whose next reply is of another kind is answered with
+/// what the coroutine proposed, as io-http's layer answers it, the reply
+/// left for the next request: a test scripts a host's decision with a
+/// `RedirectDecide` reply only when it decides otherwise.
 pub(crate) fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>) -> Run<F::Output> {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
-    let mut replies = replies.into_iter();
+    let mut replies = replies.into_iter().peekable();
     let mut asked = Vec::new();
 
     let output = loop {
         match pump.resume() {
             PumpState::Yielded { request, answer } => {
-                let reply = match (&request, replies.next()) {
-                    (HttpYield::Send(_), Some(reply @ HttpOutput::Send(_))) => reply,
-                    _ => panic!("no canned reply of the kind asked"),
+                let reply = match (&request, replies.peek()) {
+                    (HttpYield::RedirectDecide(_), Some(HttpOutput::RedirectDecide(_))) => {
+                        replies.next()
+                    }
+                    (HttpYield::RedirectDecide(params), _) => {
+                        Some(HttpOutput::RedirectDecide(params.proposed))
+                    }
+                    _ => replies.next(),
+                };
+
+                let reply = match (&request, reply) {
+                    (HttpYield::Send(_), Some(reply @ HttpOutput::Send(_)))
+                    | (HttpYield::StreamOpen(_), Some(reply @ HttpOutput::StreamOpen(_)))
+                    | (HttpYield::StreamRead(_), Some(reply @ HttpOutput::StreamRead(_)))
+                    | (HttpYield::StreamClose(_), Some(reply @ HttpOutput::StreamClose(_)))
+                    | (HttpYield::RedirectDecide(_), Some(reply @ HttpOutput::RedirectDecide(_))) => {
+                        reply
+                    }
+                    (ask, reply) => panic!("expected {}, got {}", kind(reply.as_ref()), name(ask)),
                 };
 
                 asked.push(request);
@@ -63,15 +87,30 @@ pub(crate) fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>)
     Run { output, asked }
 }
 
-/// A reply to `HttpSend`: a 200 carrying `body`.
-pub(crate) fn ok(body: &[u8]) -> HttpOutput<'static> {
-    send_with(200, &[], body)
+/// A reply to `HttpSend`: a response of `status` carrying `body`.
+pub(crate) fn send(status: u16, body: &[u8]) -> HttpOutput<'static> {
+    HttpOutput::Send(Ok(response(status, &[], body)))
 }
 
-/// A reply to `HttpSend`: a response of `status` carrying `headers` and
-/// `body`.
-pub(crate) fn send_with(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpOutput<'static> {
-    let response = HttpResponse {
+/// A reply to `HttpSend`: a 200 carrying `body`.
+pub(crate) fn ok(body: &[u8]) -> HttpOutput<'static> {
+    send(200, body)
+}
+
+/// A reply to `HttpSend`: a response of `status` carrying `headers` and no
+/// body.
+pub(crate) fn send_with(status: u16, headers: &[(&str, &str)]) -> HttpOutput<'static> {
+    HttpOutput::Send(Ok(response(status, headers, b"")))
+}
+
+/// A reply to `HttpSend`: the host failed it.
+pub(crate) fn fail(err: HttpSendError) -> HttpOutput<'static> {
+    HttpOutput::Send(Err(err))
+}
+
+/// A response of `status` carrying `headers` and `body`.
+pub(crate) fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
+    HttpResponse {
         status: HttpStatusCode(status),
         version: "HTTP/1.1".into(),
         headers: headers
@@ -79,12 +118,26 @@ pub(crate) fn send_with(status: u16, headers: &[(&str, &str)], body: &[u8]) -> H
             .map(|(name, value)| (name.to_lowercase(), String::from(*value)))
             .collect(),
         body: body.to_vec(),
-    };
-
-    HttpOutput::Send(Ok(response))
+    }
 }
 
-/// A reply to `HttpSend`: the host failed it.
-pub(crate) fn fail(err: HttpSendError) -> HttpOutput<'static> {
-    HttpOutput::Send(Err(err))
+fn name(ask: &HttpYield) -> String {
+    match ask {
+        HttpYield::Send(params) => format!("Send({:?})", params.request),
+        HttpYield::StreamOpen(params) => format!("StreamOpen({:?})", params.request),
+        HttpYield::StreamRead(stream) => format!("StreamRead({stream:?})"),
+        HttpYield::StreamClose(stream) => format!("StreamClose({stream:?})"),
+        HttpYield::RedirectDecide(params) => format!("RedirectDecide({params:?})"),
+    }
+}
+
+fn kind(reply: Option<&HttpOutput<'static>>) -> &'static str {
+    match reply {
+        Some(HttpOutput::Send(_)) => "Send",
+        Some(HttpOutput::StreamOpen(_)) => "StreamOpen",
+        Some(HttpOutput::StreamRead(_)) => "StreamRead",
+        Some(HttpOutput::StreamClose(_)) => "StreamClose",
+        Some(HttpOutput::RedirectDecide(_)) => "RedirectDecide",
+        _ => "nothing",
+    }
 }

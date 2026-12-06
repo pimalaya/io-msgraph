@@ -11,10 +11,9 @@
 use alloc::{format, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{
-    coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer, rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN,
-};
+use io_http::{coroutine::HttpSend, rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN};
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::send::{
@@ -26,7 +25,7 @@ use crate::v1::send::{
 /// Microsoft Graph message `message_id`.
 pub async fn msgraph_attachment_get_raw<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     message_id: &str,
     attachment_id: &str,
@@ -42,7 +41,7 @@ pub async fn msgraph_attachment_get_raw<V: Yields<HttpSend>>(
         path_segment(attachment_id)?
     ))?;
 
-    let request = MsgraphRequest::get_bytes(auth, url);
+    let request = MsgraphRequest::get_bytes(http_auth, url);
     let out = msgraph_send_bytes(io, request, HTTP_DEFAULT_MAX_BODY_LEN).await?;
 
     debug!("attachment raw retrieved");

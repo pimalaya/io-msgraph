@@ -7,7 +7,6 @@ mod common;
 use std::{sync::LazyLock, time::Duration};
 
 use common::{IO, empty_response, http_response, json_response, refused, run, text_response};
-use io_http::rfc6750::bearer::HttpAuthBearer;
 use io_msgraph::v1::{
     field::MsgraphField,
     query::to_query_pairs,
@@ -15,40 +14,39 @@ use io_msgraph::v1::{
     rest::users::{
         contact_folders::{
             MsgraphContactFolder, create::msgraph_contact_folder_create,
-            delete::msgraph_contact_folder_delete, list::msgraph_contact_folders_list,
+            delete::msgraph_contact_folder_delete, list::msgraph_contact_folder_list,
         },
         contacts::{
             MsgraphContact,
             create::msgraph_contact_create,
             delete::msgraph_contact_delete,
-            delta::{msgraph_contacts_delta, msgraph_contacts_delta_from_link},
-            list::MsgraphContactsListParams,
-            list::msgraph_contacts_list,
+            delta::{msgraph_contact_delta, msgraph_contact_delta_from_link},
+            list::MsgraphContactListParams,
+            list::msgraph_contact_list,
             update::msgraph_contact_update,
         },
         get::msgraph_user_get,
         mail_folders::{
             MsgraphMailFolder, create::msgraph_mail_folder_create,
-            delete::msgraph_mail_folder_delete, list::MsgraphMailFoldersListParams,
-            list::msgraph_mail_folders_list,
-            permanent_delete::msgraph_mail_folder_permanent_delete,
+            delete::msgraph_mail_folder_delete, list::MsgraphMailFolderListParams,
+            list::msgraph_mail_folder_list, permanent_delete::msgraph_mail_folder_permanent_delete,
             update::msgraph_mail_folder_update,
         },
         messages::{
             MsgraphEmailAddress, MsgraphMessage,
             attachments::{
                 delete::msgraph_attachment_delete, get_raw::msgraph_attachment_get_raw,
-                list::msgraph_attachments_list,
+                list::msgraph_attachment_list,
             },
             create_mime::msgraph_message_create_mime,
             delta::{
-                MsgraphMessagesDeltaParams, msgraph_messages_delta,
-                msgraph_messages_delta_from_link, msgraph_messages_delta_with_params,
+                MsgraphMessageDeltaParams, msgraph_message_delta, msgraph_message_delta_from_link,
+                msgraph_message_delta_with_params,
             },
             get::msgraph_message_get,
             get_raw::msgraph_message_get_raw,
-            list::MsgraphMessagesListParams,
-            list::msgraph_messages_list,
+            list::MsgraphMessageListParams,
+            list::msgraph_message_list,
             r#move::msgraph_message_move,
             update::msgraph_message_update,
         },
@@ -56,11 +54,12 @@ use io_msgraph::v1::{
     },
     send::{MsgraphSendError, parse_api_error},
 };
+use secrecy::SecretString;
 
 /// The credential every request carries, living as long as the
 /// coroutines borrowing it.
-fn auth() -> &'static HttpAuthBearer {
-    static AUTH: LazyLock<HttpAuthBearer> = LazyLock::new(|| HttpAuthBearer::new("test-token"));
+fn auth() -> &'static SecretString {
+    static AUTH: LazyLock<SecretString> = LazyLock::new(|| SecretString::from("Bearer test-token"));
     &AUTH
 }
 
@@ -79,7 +78,7 @@ fn gets_user() {
 }
 
 #[test]
-fn mail_folders_list_parses_value() {
+fn mail_folder_list_parses_value() {
     let body = r#"{
         "value": [
             { "id": "AAA", "displayName": "Inbox", "totalItemCount": 71, "unreadItemCount": 70 },
@@ -88,7 +87,7 @@ fn mail_folders_list_parses_value() {
     }"#;
 
     let params = Default::default();
-    let coroutine = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let coroutine = msgraph_mail_folder_list(IO, auth(), "me", &params);
     let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
@@ -268,7 +267,7 @@ fn rejects_a_user_id_url_resolution_drops() {
 
 #[test]
 fn a_token_holding_a_line_break_never_reaches_the_wire() {
-    let auth = HttpAuthBearer::new("test-token\r\nX-Injected: 1");
+    let auth = SecretString::from("Bearer test-token\r\nX-Injected: 1");
     let response = empty_response("HTTP/1.1 204 No Content");
 
     let coroutine = msgraph_user_get(IO, &auth, "me");
@@ -322,15 +321,15 @@ fn permanent_delete_posts_an_empty_object() {
 
 /// Unset params do not appear.
 #[test]
-fn messages_list_builds_odata_query() {
-    let params = MsgraphMessagesListParams {
+fn message_list_builds_odata_query() {
+    let params = MsgraphMessageListParams {
         top: Some(2),
         select: Some("id,subject,isRead"),
         orderby: Some("receivedDateTime desc"),
         ..Default::default()
     };
 
-    let coroutine = msgraph_messages_list(IO, auth(), "me", Some("inbox"), &params, None);
+    let coroutine = msgraph_message_list(IO, auth(), "me", Some("inbox"), &params, None);
     let (result, written) = run(
         coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
@@ -348,7 +347,7 @@ fn messages_list_builds_odata_query() {
 }
 
 #[test]
-fn messages_list_expands_an_extended_property() {
+fn message_list_expands_an_extended_property() {
     let body = r#"{
         "value": [
             {
@@ -360,12 +359,12 @@ fn messages_list_expands_an_extended_property() {
             { "id": "MSG2" }
         ]
     }"#;
-    let params = MsgraphMessagesListParams {
+    let params = MsgraphMessageListParams {
         expand: Some("singleValueExtendedProperties($filter=id eq 'Integer 0x0E08')"),
         ..Default::default()
     };
 
-    let coroutine = msgraph_messages_list(IO, auth(), "me", Some("inbox"), &params, None);
+    let coroutine = msgraph_message_list(IO, auth(), "me", Some("inbox"), &params, None);
     let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let value = result.unwrap().response.value;
 
@@ -381,7 +380,7 @@ fn messages_list_expands_an_extended_property() {
 }
 
 #[test]
-fn messages_list_selects_internet_message_headers() {
+fn message_list_selects_internet_message_headers() {
     let body = r#"{
         "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('USER1')/mailFolders('inbox')/messages(internetMessageHeaders)",
         "value": [
@@ -406,12 +405,12 @@ fn messages_list_selects_internet_message_headers() {
             }
         ]
     }"#;
-    let params = MsgraphMessagesListParams {
+    let params = MsgraphMessageListParams {
         select: Some("id,internetMessageHeaders"),
         ..Default::default()
     };
 
-    let coroutine = msgraph_messages_list(IO, auth(), "me", Some("inbox"), &params, None);
+    let coroutine = msgraph_message_list(IO, auth(), "me", Some("inbox"), &params, None);
     let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let value = result.unwrap().response.value;
 
@@ -446,7 +445,7 @@ fn messages_list_selects_internet_message_headers() {
 }
 
 #[test]
-fn messages_delta_parses_changes_and_removals() {
+fn message_delta_parses_changes_and_removals() {
     let body = r#"{
         "value": [
             {
@@ -462,7 +461,7 @@ fn messages_delta_parses_changes_and_removals() {
         "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages/delta?$skiptoken=abc"
     }"#;
 
-    let coroutine = msgraph_messages_delta(IO, auth(), "me", None, None, None);
+    let coroutine = msgraph_message_delta(IO, auth(), "me", None, None, None);
     let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
@@ -504,14 +503,14 @@ fn messages_delta_parses_changes_and_removals() {
 }
 
 #[test]
-fn messages_delta_from_link_closes_round_with_delta_link() {
+fn message_delta_from_link_closes_round_with_delta_link() {
     let body = r#"{
         "value": [],
         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/messages/delta?$deltatoken=xyz"
     }"#;
 
     let link = "https://graph.microsoft.com/v1.0/me/messages/delta?$skiptoken=abc";
-    let coroutine = msgraph_messages_delta_from_link(IO, auth(), link, None);
+    let coroutine = msgraph_message_delta_from_link(IO, auth(), link, None);
     let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
@@ -531,8 +530,8 @@ fn messages_delta_from_link_closes_round_with_delta_link() {
 }
 
 #[test]
-fn messages_delta_builds_folder_scoped_url_with_select() {
-    let coroutine = msgraph_messages_delta(
+fn message_delta_builds_folder_scoped_url_with_select() {
+    let coroutine = msgraph_message_delta(
         IO,
         auth(),
         "me",
@@ -558,8 +557,8 @@ fn messages_delta_builds_folder_scoped_url_with_select() {
 }
 
 #[test]
-fn messages_delta_addresses_explicit_user() {
-    let coroutine = msgraph_messages_delta(IO, auth(), "USER1", None, None, None);
+fn message_delta_addresses_explicit_user() {
+    let coroutine = msgraph_message_delta(IO, auth(), "USER1", None, None, None);
     let (result, written) = run(
         coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
@@ -575,14 +574,14 @@ fn messages_delta_addresses_explicit_user() {
 
 /// The page size is a header, never a query option.
 #[test]
-fn messages_delta_prefers_page_size_on_first_and_next_requests() {
-    let params = MsgraphMessagesDeltaParams {
+fn message_delta_prefers_page_size_on_first_and_next_requests() {
+    let params = MsgraphMessageDeltaParams {
         select: Some("id,subject,receivedDateTime"),
         filter: Some("receivedDateTime ge 2026-01-01T00:00:00Z"),
         expand: Some("singleValueExtendedProperties($filter=id eq 'Integer 0x0E08')"),
         max_page_size: Some(1000),
     };
-    let coroutine = msgraph_messages_delta_with_params(IO, auth(), "me", Some("inbox"), &params);
+    let coroutine = msgraph_message_delta_with_params(IO, auth(), "me", Some("inbox"), &params);
     let (result, written) = run(
         coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
@@ -614,7 +613,7 @@ fn messages_delta_prefers_page_size_on_first_and_next_requests() {
 
     let link =
         "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=abc";
-    let coroutine = msgraph_messages_delta_from_link(IO, auth(), link, Some(1000));
+    let coroutine = msgraph_message_delta_from_link(IO, auth(), link, Some(1000));
     let (result, written) = run(
         coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
@@ -632,8 +631,8 @@ fn messages_delta_prefers_page_size_on_first_and_next_requests() {
 /// The first request of a round started without params asks the page
 /// size given last, as every coroutine whose master had the builder.
 #[test]
-fn messages_delta_takes_the_page_size_last() {
-    let coroutine = msgraph_messages_delta(IO, auth(), "me", None, None, Some(25));
+fn message_delta_takes_the_page_size_last() {
+    let coroutine = msgraph_message_delta(IO, auth(), "me", None, None, Some(25));
     let (result, written) = run(
         coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
@@ -652,8 +651,8 @@ fn messages_delta_takes_the_page_size_last() {
 }
 
 #[test]
-fn messages_delta_prefers_nothing_unless_asked() {
-    let coroutine = msgraph_messages_delta(IO, auth(), "me", Some("inbox"), Some("id"), None);
+fn message_delta_prefers_nothing_unless_asked() {
+    let coroutine = msgraph_message_delta(IO, auth(), "me", Some("inbox"), Some("id"), None);
     let (result, written) = run(
         coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
@@ -664,7 +663,7 @@ fn messages_delta_prefers_nothing_unless_asked() {
     assert!(!request.contains("%24filter"), "got: {request}");
 
     let link = "https://graph.microsoft.com/v1.0/me/messages/delta?$skiptoken=abc";
-    let coroutine = msgraph_messages_delta_from_link(IO, auth(), link, None);
+    let coroutine = msgraph_message_delta_from_link(IO, auth(), link, None);
     let (result, written) = run(
         coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
@@ -675,10 +674,10 @@ fn messages_delta_prefers_nothing_unless_asked() {
 }
 
 #[test]
-fn contacts_and_events_delta_prefer_page_size_when_asked() {
-    use io_msgraph::v1::rest::users::events::delta::msgraph_events_delta_from_link;
+fn contact_and_event_delta_prefer_page_size_when_asked() {
+    use io_msgraph::v1::rest::users::events::delta::msgraph_event_delta_from_link;
 
-    let contacts = msgraph_contacts_delta(IO, auth(), "me", None, Some("id"), Some(500));
+    let contacts = msgraph_contact_delta(IO, auth(), "me", None, Some("id"), Some(500));
     let (result, written) = run(
         contacts,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
@@ -691,7 +690,7 @@ fn contacts_and_events_delta_prefer_page_size_when_asked() {
     );
 
     let link = "https://graph.microsoft.com/v1.0/me/calendarView/delta?$skiptoken=abc";
-    let events = msgraph_events_delta_from_link(IO, auth(), link, Some(200));
+    let events = msgraph_event_delta_from_link(IO, auth(), link, Some(200));
     let (result, written) = run(
         events,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
@@ -828,7 +827,7 @@ fn api_error_envelope_is_surfaced() {
         r#"{ "error": { "code": "ErrorItemNotFound", "message": "The folder does not exist." } }"#;
 
     let params = Default::default();
-    let coroutine = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let coroutine = msgraph_mail_folder_list(IO, auth(), "me", &params);
     let (result, _) = run(coroutine, &json_response("HTTP/1.1 404 Not Found", body));
 
     match result.unwrap_err() {
@@ -856,7 +855,7 @@ fn an_api_error_carries_what_its_headers_ask() {
     );
 
     let params = Default::default();
-    let coroutine = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let coroutine = msgraph_mail_folder_list(IO, auth(), "me", &params);
     let err = run(coroutine, &throttled).0.unwrap_err();
 
     assert_eq!(err.retry_after(), Some(Duration::from_secs(17)));
@@ -877,7 +876,7 @@ fn an_api_error_carries_what_its_headers_ask() {
     );
 
     let params = Default::default();
-    let coroutine = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let coroutine = msgraph_mail_folder_list(IO, auth(), "me", &params);
     let err = run(coroutine, &unauthorized).0.unwrap_err();
 
     let api = err.api().unwrap();
@@ -899,7 +898,7 @@ fn a_response_carries_its_headers() {
     );
 
     let params = Default::default();
-    let coroutine = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let coroutine = msgraph_mail_folder_list(IO, auth(), "me", &params);
     let out = run(coroutine, &answered).0.unwrap();
 
     let applied = out
@@ -978,7 +977,7 @@ fn lists_message_attachments() {
         ]
     }"#;
 
-    let coroutine = msgraph_attachments_list(IO, auth(), "me", "ID1");
+    let coroutine = msgraph_attachment_list(IO, auth(), "me", "ID1");
     let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
@@ -1023,7 +1022,7 @@ fn deletes_attachment_issues_delete() {
 }
 
 #[test]
-fn contact_folders_list_parses_value() {
+fn contact_folder_list_parses_value() {
     let body = r#"{
         "value": [
             { "id": "AAA", "displayName": "Contacts" },
@@ -1032,7 +1031,7 @@ fn contact_folders_list_parses_value() {
     }"#;
 
     let params = Default::default();
-    let coroutine = msgraph_contact_folders_list(IO, auth(), "me", &params);
+    let coroutine = msgraph_contact_folder_list(IO, auth(), "me", &params);
     let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
@@ -1095,15 +1094,15 @@ fn deletes_contact_folder_issues_delete() {
 
 /// Unset params do not appear.
 #[test]
-fn contacts_list_builds_odata_query() {
-    let params = MsgraphContactsListParams {
+fn contact_list_builds_odata_query() {
+    let params = MsgraphContactListParams {
         top: Some(5),
         select: Some("id,displayName,emailAddresses"),
         orderby: Some("displayName"),
         ..Default::default()
     };
 
-    let coroutine = msgraph_contacts_list(IO, auth(), "me", Some("AAA"), &params, None);
+    let coroutine = msgraph_contact_list(IO, auth(), "me", Some("AAA"), &params, None);
     let (result, written) = run(
         coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
@@ -1120,7 +1119,7 @@ fn contacts_list_builds_odata_query() {
 }
 
 #[test]
-fn contacts_delta_parses_changes_and_removals() {
+fn contact_delta_parses_changes_and_removals() {
     let body = r#"{
         "value": [
             { "id": "CT1", "givenName": "Alice" },
@@ -1129,7 +1128,7 @@ fn contacts_delta_parses_changes_and_removals() {
         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/contacts/delta?$deltatoken=xyz"
     }"#;
 
-    let coroutine = msgraph_contacts_delta(IO, auth(), "me", Some("AAA"), Some("id"), None);
+    let coroutine = msgraph_contact_delta(IO, auth(), "me", Some("AAA"), Some("id"), None);
     let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
@@ -1157,10 +1156,10 @@ fn contacts_delta_parses_changes_and_removals() {
 /// The link carries the folder, the select and the token, so none of
 /// them are rebuilt.
 #[test]
-fn contacts_delta_from_link_requests_it_verbatim() {
+fn contact_delta_from_link_requests_it_verbatim() {
     let link =
         "https://graph.microsoft.com/v1.0/me/contactFolders('AAA')/contacts/delta?$deltatoken=xyz";
-    let coroutine = msgraph_contacts_delta_from_link(IO, auth(), link, None);
+    let coroutine = msgraph_contact_delta_from_link(IO, auth(), link, None);
     let (result, written) = run(
         coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
@@ -1245,7 +1244,7 @@ fn deletes_contact_issues_delete() {
 
 #[test]
 fn query_pairs_rename_to_odata_options() {
-    let params = MsgraphMailFoldersListParams {
+    let params = MsgraphMailFolderListParams {
         top: Some(10),
         include_hidden_folders: Some(true),
         ..Default::default()
@@ -1258,16 +1257,16 @@ fn query_pairs_rename_to_odata_options() {
 }
 
 #[test]
-fn calendars_list_parses_value() {
+fn calendar_list_parses_value() {
     use io_msgraph::v1::rest::users::calendars::list::{
-        MsgraphCalendarsListParams, msgraph_calendars_list,
+        MsgraphCalendarListParams, msgraph_calendar_list,
     };
 
     let body = r##"{ "value": [
         { "id": "CAL1", "name": "Calendar", "isDefaultCalendar": true, "hexColor": "#ff0000" }
     ] }"##;
-    let params = MsgraphCalendarsListParams::default();
-    let coroutine = msgraph_calendars_list(IO, auth(), "me", &params);
+    let params = MsgraphCalendarListParams::default();
+    let coroutine = msgraph_calendar_list(IO, auth(), "me", &params);
     let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap().response;
 
@@ -1401,8 +1400,8 @@ fn a_series_reaches_its_instances_through_the_coroutines() {
         create::msgraph_event_create,
         delete::msgraph_event_delete,
         ical::{MSGRAPH_EVENT_ICAL_SELECT, MsgraphEventInstanceAction, MsgraphEventSeries},
-        instances::msgraph_event_instances,
-        list::MsgraphEventsListParams,
+        instances::msgraph_event_instance_list,
+        list::MsgraphEventListParams,
         update::msgraph_event_update,
     };
 
@@ -1430,7 +1429,7 @@ fn a_series_reaches_its_instances_through_the_coroutines() {
             { "id": "I4", "type": "occurrence", "originalStart": "2026-11-26T13:00:00Z" }
         ] }"#,
     );
-    let params = MsgraphEventsListParams {
+    let params = MsgraphEventListParams {
         select: Some(MSGRAPH_EVENT_ICAL_SELECT),
         ..Default::default()
     };
@@ -1438,7 +1437,8 @@ fn a_series_reaches_its_instances_through_the_coroutines() {
     let mut requests = Vec::new();
     for change in &series.instances {
         let (start, end) = &change.window;
-        let coroutine = msgraph_event_instances(IO, auth(), "me", &master.id, start, end, &params);
+        let coroutine =
+            msgraph_event_instance_list(IO, auth(), "me", &master.id, start, end, &params);
         let instances = run(coroutine, &listing).0.unwrap().response.value;
         let instance = instances
             .iter()
@@ -1479,16 +1479,16 @@ fn a_series_reaches_its_instances_through_the_coroutines() {
 }
 
 #[test]
-fn event_instances_and_calendar_view_carry_their_window() {
+fn event_instance_list_and_calendar_view_carry_their_window() {
     use io_msgraph::v1::rest::users::events::{
-        calendar_view::msgraph_calendar_view, instances::msgraph_event_instances,
-        list::MsgraphEventsListParams,
+        calendar_view::msgraph_calendar_view, instances::msgraph_event_instance_list,
+        list::MsgraphEventListParams,
     };
 
-    let params = MsgraphEventsListParams::default();
+    let params = MsgraphEventListParams::default();
     let empty = json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#);
 
-    let coroutine = msgraph_event_instances(
+    let coroutine = msgraph_event_instance_list(
         IO,
         auth(),
         "me",
@@ -1532,8 +1532,8 @@ fn event_instances_and_calendar_view_carry_their_window() {
 }
 
 #[test]
-fn events_delta_parses_changes_and_removals() {
-    use io_msgraph::v1::rest::users::events::delta::msgraph_events_delta;
+fn event_delta_parses_changes_and_removals() {
+    use io_msgraph::v1::rest::users::events::delta::msgraph_event_delta;
 
     let body = r#"{
         "value": [
@@ -1542,7 +1542,7 @@ fn events_delta_parses_changes_and_removals() {
         ],
         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=abc"
     }"#;
-    let coroutine = msgraph_events_delta(
+    let coroutine = msgraph_event_delta(
         IO,
         auth(),
         "me",
@@ -1566,10 +1566,10 @@ fn events_delta_parses_changes_and_removals() {
 }
 
 #[test]
-fn todo_lists_list_reads_the_built_in_lists() {
+fn todo_list_list_reads_the_built_in_lists() {
     use io_msgraph::v1::rest::users::todo::lists::{
         MsgraphTodoWellknownListName,
-        list::{MsgraphTodoListsListParams, msgraph_todo_lists_list},
+        list::{MsgraphTodoListListParams, msgraph_todo_list_list},
     };
 
     let body = r#"{
@@ -1579,8 +1579,8 @@ fn todo_lists_list_reads_the_built_in_lists() {
             { "displayName": "Later", "wellknownListName": "somethingNew", "id": "TL2" }
         ]
     }"#;
-    let params = MsgraphTodoListsListParams::default();
-    let coroutine = msgraph_todo_lists_list(IO, auth(), "alice@example.com", &params);
+    let params = MsgraphTodoListListParams::default();
+    let coroutine = msgraph_todo_list_list(IO, auth(), "alice@example.com", &params);
     let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap().response;
 
@@ -1683,9 +1683,9 @@ fn todo_task_writes_post_and_patch_into_the_list() {
 /// The first row is a removal as Graph sends it, with two defaulted
 /// fields.
 #[test]
-fn todo_tasks_delta_parses_changes_and_removals() {
+fn todo_task_delta_parses_changes_and_removals() {
     use io_msgraph::v1::rest::users::todo::tasks::{
-        MsgraphTodoTaskStatus, delta::msgraph_todo_tasks_delta,
+        MsgraphTodoTaskStatus, delta::msgraph_todo_task_delta,
     };
 
     let body = r#"{
@@ -1698,7 +1698,7 @@ fn todo_tasks_delta_parses_changes_and_removals() {
         ],
         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/todo/lists/TL1/tasks/delta?$deltatoken=abc"
     }"#;
-    let coroutine = msgraph_todo_tasks_delta(IO, auth(), "me", "TL1", None, Some(50));
+    let coroutine = msgraph_todo_task_delta(IO, auth(), "me", "TL1", None, Some(50));
     let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap().response;
 
@@ -1748,13 +1748,13 @@ fn rejects_an_attachment_over_what_one_request_takes() {
 #[test]
 fn rejects_a_link_off_the_graph_origin() {
     use io_msgraph::v1::rest::users::{
-        events::{delta::msgraph_events_delta_from_link, list::msgraph_events_list_from_link},
+        events::{delta::msgraph_event_delta_from_link, list::msgraph_event_list_from_link},
         todo::{
             lists::{
-                delta::msgraph_todo_lists_delta_from_link, list::msgraph_todo_lists_list_from_link,
+                delta::msgraph_todo_list_delta_from_link, list::msgraph_todo_list_list_from_link,
             },
             tasks::{
-                delta::msgraph_todo_tasks_delta_from_link, list::msgraph_todo_tasks_list_from_link,
+                delta::msgraph_todo_task_delta_from_link, list::msgraph_todo_task_list_from_link,
             },
         },
     };
@@ -1766,14 +1766,14 @@ fn rejects_a_link_off_the_graph_origin() {
         "https://other.example/v1.0/me/messages/delta?$deltatoken=abc",
     ] {
         let refusals = [
-            refused(msgraph_messages_delta_from_link(IO, auth(), link, None)).err(),
-            refused(msgraph_contacts_delta_from_link(IO, auth(), link, None)).err(),
-            refused(msgraph_events_delta_from_link(IO, auth(), link, None)).err(),
-            refused(msgraph_events_list_from_link(IO, auth(), link, None)).err(),
-            refused(msgraph_todo_lists_delta_from_link(IO, auth(), link, None)).err(),
-            refused(msgraph_todo_lists_list_from_link(IO, auth(), link)).err(),
-            refused(msgraph_todo_tasks_delta_from_link(IO, auth(), link, None)).err(),
-            refused(msgraph_todo_tasks_list_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_message_delta_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_contact_delta_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_event_delta_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_event_list_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_todo_list_delta_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_todo_list_list_from_link(IO, auth(), link)).err(),
+            refused(msgraph_todo_task_delta_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_todo_task_list_from_link(IO, auth(), link, None)).err(),
         ];
 
         for err in refusals {
@@ -1794,7 +1794,7 @@ fn a_listing_follows_its_next_link() {
         "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/mailFolders?$skip=1"
     }"#;
     let params = Default::default();
-    let list = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let list = msgraph_mail_folder_list(IO, auth(), "me", &params);
     let (result, _) = run(list, &json_response("HTTP/1.1 200 OK", first));
     let link = result.unwrap().response.next_link.unwrap();
 
@@ -1841,7 +1841,7 @@ fn a_server_error_is_retryable_only_where_a_repeat_is_safe() {
     assert!(!err.is_retryable(), "a mail may have left: {err}");
 
     let params = Default::default();
-    let list = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let list = msgraph_mail_folder_list(IO, auth(), "me", &params);
     let err = run(list, &unavailable).0.unwrap_err();
     assert!(err.is_retryable(), "{err}");
 
@@ -1905,7 +1905,7 @@ fn http_send_error_is_none_for_a_refusal() {
     };
     use url::Url;
 
-    let auth = HttpAuthBearer::new("token");
+    let auth = SecretString::from("Bearer token");
     let ftp = Url::parse("ftp://graph.microsoft.com/v1.0/me").unwrap();
     let https = Url::parse("https://graph.microsoft.com/v1.0/me").unwrap();
 

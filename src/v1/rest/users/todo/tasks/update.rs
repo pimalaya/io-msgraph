@@ -6,8 +6,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
@@ -25,7 +26,7 @@ use crate::v1::{
 /// written this way.
 pub async fn msgraph_todo_task_update<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     list_id: &str,
     id: &str,
@@ -42,7 +43,7 @@ pub async fn msgraph_todo_task_update<V: Yields<HttpSend>>(
         path_segment(id)?
     );
     let url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-    let request = MsgraphRequest::patch_json(auth, url, task)?;
+    let request = MsgraphRequest::patch_json(http_auth, url, task)?;
 
     let out = msgraph_send(io, request).await?;
     debug!("to do task updated");

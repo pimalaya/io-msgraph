@@ -6,8 +6,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::send::{
@@ -20,7 +21,7 @@ use crate::v1::send::{
 /// Deletes the task `id` of the list `list_id`.
 pub async fn msgraph_todo_task_delete<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     list_id: &str,
     id: &str,
@@ -35,7 +36,7 @@ pub async fn msgraph_todo_task_delete<V: Yields<HttpSend>>(
         path_segment(id)?
     );
     let url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-    let request = MsgraphRequest::delete(auth, url);
+    let request = MsgraphRequest::delete(http_auth, url);
 
     let out = msgraph_send(io, request).await?;
     debug!("to do task deleted");

@@ -6,15 +6,15 @@ mod common;
 use std::sync::Mutex;
 
 use common::{IO, json_response, run};
-use io_http::rfc6750::bearer::HttpAuthBearer;
 use io_msgraph::v1::{
     page::msgraph_page_get,
     rest::{
         batch::{MsgraphBatchRequest, msgraph_batch},
-        users::messages::{delta::msgraph_messages_delta_from_link, get::msgraph_message_get},
+        users::messages::{delta::msgraph_message_delta_from_link, get::msgraph_message_get},
     },
 };
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use secrecy::SecretString;
 
 /// Every record logged, rendered.
 static RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -41,11 +41,11 @@ fn no_record_holds_the_token_or_a_link_query() {
     let _ = log::set_logger(&CAPTURE);
     log::set_max_level(LevelFilter::Trace);
 
-    let auth = HttpAuthBearer::new("hunter2");
+    let auth = SecretString::from("Bearer hunter2");
     let link = "https://graph.microsoft.com/v1.0/me/messages/delta?$deltatoken=s3cr3t";
     let page = json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#);
 
-    let delta = msgraph_messages_delta_from_link(IO, &auth, link, None);
+    let delta = msgraph_message_delta_from_link(IO, &auth, link, None);
     run(delta, &page).0.unwrap();
 
     let next = msgraph_page_get::<_, serde_json::Value>(IO, &auth, link, Some(5));
@@ -77,7 +77,7 @@ fn no_record_holds_the_token_of_a_link_graph_answered() {
     let _ = log::set_logger(&CAPTURE);
     log::set_max_level(LevelFilter::Trace);
 
-    let auth = HttpAuthBearer::new("hunter2");
+    let auth = SecretString::from("Bearer hunter2");
     let link = "https://graph.microsoft.com/v1.0/me/messages/delta?$deltatoken=s3cr3t";
     let body = r#"{
         "value": [],
@@ -86,7 +86,7 @@ fn no_record_holds_the_token_of_a_link_graph_answered() {
     }"#;
     let page = json_response("HTTP/1.1 200 OK", body);
 
-    let delta = msgraph_messages_delta_from_link(IO, &auth, link, None);
+    let delta = msgraph_message_delta_from_link(IO, &auth, link, None);
     let out = run(delta, &page).0.unwrap();
     let shown = format!("{out:?}");
     assert!(!shown.contains("n3xtt0ken"), "{shown}");

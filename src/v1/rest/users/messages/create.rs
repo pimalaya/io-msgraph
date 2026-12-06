@@ -6,8 +6,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
@@ -24,7 +25,7 @@ use crate::v1::{
 /// (a folder id or a well-known name such as `drafts`).
 pub async fn msgraph_message_create<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     folder: Option<&str>,
     message: &MsgraphMessage,
@@ -39,7 +40,7 @@ pub async fn msgraph_message_create<V: Yields<HttpSend>>(
         None => format!("{user}/messages"),
     };
     let url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-    let request = MsgraphRequest::post_json(auth, url, message)?;
+    let request = MsgraphRequest::post_json(http_auth, url, message)?;
 
     let out = msgraph_send(io, request).await?;
     debug!("message created");

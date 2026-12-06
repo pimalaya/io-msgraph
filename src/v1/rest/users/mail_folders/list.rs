@@ -5,8 +5,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
@@ -21,11 +22,11 @@ use crate::v1::{
 };
 
 /// One page of mail folders.
-pub type MsgraphMailFoldersListResponse = MsgraphPage<MsgraphMailFolder>;
+pub type MsgraphMailFolderListResponse = MsgraphPage<MsgraphMailFolder>;
 
 /// OData query parameters for listing mail folders.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub struct MsgraphMailFoldersListParams<'a> {
+pub struct MsgraphMailFolderListParams<'a> {
     /// Maximum number of folders per page (`$top`).
     #[serde(rename = "$top")]
     pub top: Option<u32>,
@@ -44,12 +45,12 @@ pub struct MsgraphMailFoldersListParams<'a> {
 ///
 /// Lists the top-level mail folders, filtered by the OData
 /// `params`.
-pub async fn msgraph_mail_folders_list<V: Yields<HttpSend>>(
+pub async fn msgraph_mail_folder_list<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
-    params: &MsgraphMailFoldersListParams<'_>,
-) -> Result<MsgraphSendOutput<MsgraphMailFoldersListResponse>, MsgraphSendError> {
+    params: &MsgraphMailFolderListParams<'_>,
+) -> Result<MsgraphSendOutput<MsgraphMailFolderListResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph mail folders listing");
     trace!("params: {params:?}");
 
@@ -57,7 +58,7 @@ pub async fn msgraph_mail_folders_list<V: Yields<HttpSend>>(
     let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/mailFolders"))?;
     url.query_pairs_mut().extend_pairs(to_query_pairs(params));
 
-    let request = MsgraphRequest::get(auth, url);
+    let request = MsgraphRequest::get(http_auth, url);
 
     let out = msgraph_send(io, request).await?;
     debug!("mail folders listed");

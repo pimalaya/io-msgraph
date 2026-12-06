@@ -6,8 +6,9 @@
 use alloc::{format, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::send::{
@@ -20,7 +21,7 @@ use crate::v1::send::{
 /// Sends the draft message `id`.
 pub async fn msgraph_message_send<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     id: &str,
 ) -> Result<MsgraphSendOutput<MsgraphNoResponse>, MsgraphSendError> {
@@ -30,7 +31,7 @@ pub async fn msgraph_message_send<V: Yields<HttpSend>>(
     let user = user_path(user_id)?;
     let url = Url::parse(MSGRAPH_API_BASE)?
         .join(&format!("{user}/messages/{}/send", path_segment(id)?))?;
-    let request = MsgraphRequest::with_method(auth, "POST", url, None, Vec::new());
+    let request = MsgraphRequest::with_method(http_auth, "POST", url, None, Vec::new());
 
     let out = msgraph_send(io, request).await?;
     debug!("draft sent");

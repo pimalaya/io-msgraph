@@ -29,10 +29,10 @@
 //! the `ical` and `vcard` projections under their own feature. The
 //! `client` feature, on by default, adds the I/O-free coroutines, the
 //! whole Microsoft Graph REST logic ([`v1::send`], [`v1::page`] and every
-//! operation module under [`v1::rest`]), with io-free, io-http,
-//! base64-codec, log and url. The `std` feature, on by default, adds
-//! [`v1::client`]: the `MsgraphClient` and `MsgraphClientAsync` traits,
-//! every operation a default method over one `run`, and
+//! operation module under [`v1::rest`]), and [`v1::client`]'s
+//! `MsgraphClient` and `MsgraphClientAsync` traits, every operation a
+//! default method over one `run`, with io-free, io-http, base64-codec,
+//! log, secrecy and url. The `std` feature, on by default, adds
 //! `MsgraphClientStd`, a blocking client over io-http's, keeping one
 //! connection per origin. The crate picks no TLS provider: the
 //! application enables one on pimalaya-stream.
@@ -55,7 +55,7 @@
 //!
 //! A Graph call is a single HTTP request/response, so every operation is
 //! a thin wrapper around one shared exchange, [`v1::send::msgraph_send`]:
-//! it sends a [`v1::send::MsgraphRequest`] (the bearer token, JSON in
+//! it sends a [`v1::send::MsgraphRequest`] (the credential, JSON in
 //! and out) with one `HttpSend` and parses either the 2xx body or Graph's
 //! error envelope into [`v1::send::MsgraphSendError`], whose
 //! [`v1::send::MsgraphApiError`] keeps what the answer asks of the
@@ -80,7 +80,7 @@
 //! Public items follow `<Domain><Target><Verb><Ext>`: the domain is
 //! `Msgraph`, the target-verb pair mirrors the REST operation
 //! (`msgraph_mail_folder_create` for creating a mail folder,
-//! `msgraph_contacts_list` for listing contacts) and the extension
+//! `msgraph_contact_list` for listing contacts) and the extension
 //! distinguishes companions (`Params`, `Response`, `Error`). Pure data
 //! resources omit the verb (`MsgraphMessage`, `MsgraphContact`); the
 //! target is omitted when the verb applies to the whole exchange
@@ -121,8 +121,10 @@
 //! ## Authentication
 //!
 //! io-msgraph does no OAuth itself: the Graph API only accepts OAuth
-//! 2.0 bearer tokens, so the credential is exactly a bare access token,
-//! and minting or refreshing it is the caller's responsibility. The
+//! 2.0 bearer tokens, so the credential is the whole `Authorization`
+//! header value, `Bearer` and the access token, held as a
+//! `SecretString`, and minting or refreshing it is the caller's
+//! responsibility. The
 //! base URL is fixed ([`v1::send::MSGRAPH_API_BASE`]); the mailbox
 //! owner is addressed by [`v1::send::user_path`], which yields `me` for
 //! the authenticated user or `users/{id}` for an explicit user id or
@@ -132,9 +134,9 @@
 //!
 //! Coroutines pair a `debug!` lifecycle line with one `trace!` per
 //! input variable, and a `debug!` plus `trace!("out: ...")` when they
-//! complete; the crate never logs above `debug!`. A URL is logged as its
-//! scheme, host and path, never its query, which carries the token of a
-//! link Graph issued.
+//! complete; the crate never logs above `debug!`. A URL is logged through
+//! io-http's `HttpUrlLog`: its userinfo marked, its query values (the
+//! token of a link Graph issued among them) redacted behind their keys.
 //!
 //! ## Example
 //!
@@ -150,10 +152,10 @@
 //! };
 //! use io_http::{
 //!     coroutine::{Http, HttpOutput, HttpSendError, HttpSendParams, HttpYield},
-//!     rfc6750::bearer::HttpAuthBearer,
 //!     rfc9110::{response::HttpResponse, status::HttpStatusCode},
 //! };
 //! use io_msgraph::v1::rest::users::get::msgraph_user_get;
+//! use secrecy::SecretString;
 //!
 //! /// The platform's own HTTP stack.
 //! fn platform_send(
@@ -170,8 +172,8 @@
 //!     })
 //! }
 //!
-//! let auth = HttpAuthBearer::new("token");
-//! let coroutine = pin!(msgraph_user_get(Io::<Http>::new(), &auth, "me"));
+//! let http_auth = SecretString::from("Bearer token");
+//! let coroutine = pin!(msgraph_user_get(Io::<Http>::new(), &http_auth, "me"));
 //! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
 //!
 //! let out = loop {

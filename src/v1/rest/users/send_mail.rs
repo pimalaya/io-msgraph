@@ -7,8 +7,9 @@ use alloc::{format, vec::Vec};
 
 use base64_codec::codec::Base64Codec;
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
@@ -33,7 +34,7 @@ struct MsgraphMailSendRequest<'a> {
 /// `save_to_sent_items` is set.
 pub async fn msgraph_mail_send<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     message: &MsgraphMessage,
     save_to_sent_items: bool,
@@ -47,7 +48,7 @@ pub async fn msgraph_mail_send<V: Yields<HttpSend>>(
         message,
         save_to_sent_items,
     };
-    let request = MsgraphRequest::post_json(auth, url, &body)?;
+    let request = MsgraphRequest::post_json(http_auth, url, &body)?;
 
     let out = msgraph_send(io, request).await?;
     debug!("mail sent (json)");
@@ -61,7 +62,7 @@ pub async fn msgraph_mail_send<V: Yields<HttpSend>>(
 /// Sends the message given as `raw` RFC 5322 MIME bytes.
 pub async fn msgraph_mail_send_mime<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     raw: &[u8],
 ) -> Result<MsgraphSendOutput<MsgraphNoResponse>, MsgraphSendError> {
@@ -72,7 +73,7 @@ pub async fn msgraph_mail_send_mime<V: Yields<HttpSend>>(
     let mut body = Vec::new();
     Base64Codec::default().encode_vec(raw, &mut body);
 
-    let request = MsgraphRequest::post_text(auth, url, body);
+    let request = MsgraphRequest::post_text(http_auth, url, body);
 
     let out = msgraph_send(io, request).await?;
     debug!("mail sent (mime)");

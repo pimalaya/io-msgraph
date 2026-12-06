@@ -6,8 +6,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
@@ -24,7 +25,7 @@ use crate::v1::{
 /// given (a calendar id).
 pub async fn msgraph_event_create<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     calendar: Option<&str>,
     event: &MsgraphEvent,
@@ -39,7 +40,7 @@ pub async fn msgraph_event_create<V: Yields<HttpSend>>(
         None => format!("{user}/events"),
     };
     let url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-    let request = MsgraphRequest::post_json(auth, url, event)?;
+    let request = MsgraphRequest::post_json(http_auth, url, event)?;
 
     let out = msgraph_send(io, request).await?;
     debug!("event created");

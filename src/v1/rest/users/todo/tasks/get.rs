@@ -5,8 +5,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
@@ -26,7 +27,7 @@ use crate::v1::{
 /// Extended properties and checklist items come back only expanded.
 pub async fn msgraph_todo_task_get<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     list_id: &str,
     id: &str,
@@ -52,7 +53,7 @@ pub async fn msgraph_todo_task_get<V: Yields<HttpSend>>(
         url.query_pairs_mut().append_pair("$expand", expand);
     }
 
-    let request = MsgraphRequest::get(auth, url);
+    let request = MsgraphRequest::get(http_auth, url);
 
     let out = msgraph_send(io, request).await?;
     debug!("to do task retrieved");

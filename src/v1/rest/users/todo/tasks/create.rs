@@ -5,8 +5,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
@@ -23,7 +24,7 @@ use crate::v1::{
 /// extended properties included.
 pub async fn msgraph_todo_task_create<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     list_id: &str,
     task: &MsgraphTodoTask,
@@ -35,7 +36,7 @@ pub async fn msgraph_todo_task_create<V: Yields<HttpSend>>(
     let user = user_path(user_id)?;
     let path = format!("{user}/todo/lists/{}/tasks", path_segment(list_id)?);
     let url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-    let request = MsgraphRequest::post_json(auth, url, task)?;
+    let request = MsgraphRequest::post_json(http_auth, url, task)?;
 
     let out = msgraph_send(io, request).await?;
     debug!("to do task created");

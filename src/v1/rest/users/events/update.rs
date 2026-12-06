@@ -5,8 +5,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
@@ -22,7 +23,7 @@ use crate::v1::{
 /// Patches the event `id` with the set and null fields of `event`.
 pub async fn msgraph_event_update<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     id: &str,
     event: &MsgraphEvent,
@@ -34,7 +35,7 @@ pub async fn msgraph_event_update<V: Yields<HttpSend>>(
     let user = user_path(user_id)?;
     let url =
         Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/events/{}", path_segment(id)?))?;
-    let request = MsgraphRequest::patch_json(auth, url, event)?;
+    let request = MsgraphRequest::patch_json(http_auth, url, event)?;
 
     let out = msgraph_send(io, request).await?;
     debug!("event updated");

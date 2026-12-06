@@ -6,8 +6,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
@@ -22,11 +23,11 @@ use crate::v1::{
 };
 
 /// One page of contacts.
-pub type MsgraphContactsListResponse = MsgraphPage<MsgraphContact>;
+pub type MsgraphContactListResponse = MsgraphPage<MsgraphContact>;
 
 /// OData query parameters for listing contacts.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub struct MsgraphContactsListParams<'a> {
+pub struct MsgraphContactListParams<'a> {
     /// Maximum number of contacts per page (`$top`).
     #[serde(rename = "$top")]
     pub top: Option<u32>,
@@ -60,14 +61,14 @@ pub struct MsgraphContactsListParams<'a> {
 /// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
 /// across pages: ask it again on every page request, the ones built
 /// from an `@odata.nextLink` included.
-pub async fn msgraph_contacts_list<V: Yields<HttpSend>>(
+pub async fn msgraph_contact_list<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     folder: Option<&str>,
-    params: &MsgraphContactsListParams<'_>,
+    params: &MsgraphContactListParams<'_>,
     max_page_size: Option<u32>,
-) -> Result<MsgraphSendOutput<MsgraphContactsListResponse>, MsgraphSendError> {
+) -> Result<MsgraphSendOutput<MsgraphContactListResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph contacts listing");
     trace!("folder: {folder:?}");
     trace!("params: {params:?}");
@@ -80,7 +81,7 @@ pub async fn msgraph_contacts_list<V: Yields<HttpSend>>(
     let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
     url.query_pairs_mut().extend_pairs(to_query_pairs(params));
 
-    let request = MsgraphRequest::get(auth, url).max_page_size_opt(max_page_size);
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 
     let out = msgraph_send(io, request).await?;
     debug!("contacts listed");

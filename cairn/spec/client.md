@@ -9,7 +9,7 @@ status: current
 How a host runs the coroutines: the one exchange each asks, what the library lets out of it in logs, messages and `Debug`, and the `MsgraphClient` and `MsgraphClientAsync` trait pair with the std client implementing it.
 
 ### Requirement: Every operation is an async fn asking HttpSend
-Every coroutine SHALL be a plain `async fn` on io-free, named `msgraph_` then its resource and operation in snake case (`msgraph_mail_folder_get`), one started from a link or from parameters taking the suffix `_from_link` or `_with_params`, taking `Io<V>` then its arguments, a coroutine that can ask a page size taking `max_page_size: Option<u32>` last, and SHALL bound its vocabulary by `Yields<HttpSend>` only, so that a host answers it with io-http's layer or with an HTTP stack of its own. Every request SHALL go through one exchange, `msgraph_send` (JSON) or `msgraph_send_bytes` (a `$value` body), each asking exactly one `HttpSend` with the default `NetProfile`; a coroutine refusing its arguments SHALL ask nothing. No output SHALL carry `keep_alive`: connections are the host's.
+Every coroutine SHALL be a plain `async fn` on io-free, named `msgraph_` then its resource and operation in snake case (`msgraph_mail_folder_get`), one started from a link or from parameters taking the suffix `_from_link` or `_with_params`, taking `Io<V>`, then the credential as `http_auth: &SecretString` (the whole `Authorization` header value, `Bearer` and the token), then its arguments, its target singular (`msgraph_message_list`, `msgraph_event_instance_list`), a coroutine that can ask a page size taking `max_page_size: Option<u32>` last, and SHALL bound its vocabulary by `Yields<HttpSend>` only, so that a host answers it with io-http's layer or with an HTTP stack of its own. Every request SHALL go through one exchange, `msgraph_send` (JSON) or `msgraph_send_bytes` (a `$value` body), each asking exactly one `HttpSend` with the default `NetProfile`; a coroutine refusing its arguments SHALL ask nothing. No output SHALL carry `keep_alive`: connections are the host's.
 
 #### Scenario: A platform HTTP stack
 - GIVEN a host answering `HttpSend` with its own stack
@@ -22,20 +22,20 @@ Every coroutine SHALL be a plain `async fn` on io-free, named `msgraph_` then it
 - THEN it completes with `InvalidRequest` and no request is asked
 
 ### Requirement: Secrets stay out of logs, messages and Debug
-The library SHALL log a request URL, and a link Graph issued, as its scheme, host and path only, never its userinfo, query or fragment, a paging or delta link carrying its token in its query. The message and the `Debug` of `MsgraphSendError::UnexpectedRedirect` SHALL show its URL the same way, and so SHALL the `Debug` of `MsgraphPage` its `next_link` and `delta_link`, the `Debug` of `MsgraphBatchRequest` its `url`, and the `Debug` of `MsgraphBatchResponse` the `@odata.nextLink` and `@odata.deltaLink` of its body, so that neither `trace!("out: ..")` nor a caller printing an output shows a token.
+The library SHALL log a request URL, and a link Graph issued, through io-http's `HttpUrlLog`: its userinfo marked `[REDACTED]@`, its query values redacted behind their keys, no fragment, a paging or delta link carrying its token in its query. The message and the `Debug` of `MsgraphSendError::UnexpectedRedirect` SHALL show its URL the same way, and so SHALL the `Debug` of `MsgraphPage` its `next_link` and `delta_link`, the `Debug` of `MsgraphBatchRequest` its `url`, and the `Debug` of `MsgraphBatchResponse` the `@odata.nextLink` and `@odata.deltaLink` of its body, so that neither `trace!("out: ..")` nor a caller printing an output shows a token.
 
 #### Scenario: A delta link carrying its token
 - GIVEN the bearer token `hunter2` and the link `https://graph.microsoft.com/v1.0/me/messages/delta?$deltatoken=s3cr3t`
-- WHEN `msgraph_messages_delta_from_link` and `msgraph_page_get` run with trace logging on
-- THEN a record shows `https://graph.microsoft.com/v1.0/me/messages/delta`, and no record holds `hunter2` or `s3cr3t`
+- WHEN `msgraph_message_delta_from_link` and `msgraph_page_get` run with trace logging on
+- THEN a record shows `https://graph.microsoft.com/v1.0/me/messages/delta?$deltatoken=[REDACTED]`, and no record holds `hunter2` or `s3cr3t`
 
 #### Scenario: A page answering both links
 - GIVEN a delta page answering an `@odata.nextLink` holding `$skiptoken=n3xtt0ken` and an `@odata.deltaLink` holding `$deltatoken=d3ltat0ken`, and a batch whose request URL holds `$skiptoken=b4tcht0ken` and whose inner response answers a next link holding `inn3rt0ken`
-- WHEN `msgraph_messages_delta_from_link`, `msgraph_page_get` and `msgraph_batch` run with trace logging on, and the caller prints the delta output with `Debug`
+- WHEN `msgraph_message_delta_from_link`, `msgraph_page_get` and `msgraph_batch` run with trace logging on, and the caller prints the delta output with `Debug`
 - THEN no record and no `Debug` holds any of the four tokens, and the `Debug` shows `https://graph.microsoft.com/v1.0/me/messages/delta`
 
 ### Requirement: The client trait pair runs coroutines over Http
-`MsgraphClient` and `MsgraphClientAsync` SHALL each require `run`, running a coroutine over io-http's `Http` vocabulary, `http_auth` and `user_id`, and SHALL give the operations as defaults over them, from one list expanded twice (`msgraph_client_methods!`), plus `send`, running `msgraph_send` on a `MsgraphRequest` the caller built; the async twin's futures SHALL be `Send`. `MsgraphClientError::http_send_error` and `MsgraphSendError::http_send_error` SHALL give the HTTP exchange failure an error comes from (`Connect`, `Net`, or a `Send` reading the response), the first walking its source chain, `None` for a failure of Graph's own and `None` for a request refused before any byte of it was sent (`HttpSendError::is_refused`: an unsupported scheme, a URL with no host, a head that cannot be serialised).
+`MsgraphClient` and `MsgraphClientAsync`, `MsgraphClientError` and `IO` SHALL build under the `client` feature with no std; `MsgraphClientStd`, `MsgraphClientStdOptions` and `MSGRAPH_READ_TIMEOUT` under `std`. The pair SHALL each require `run`, running a coroutine over io-http's `Http` vocabulary, `http_auth` (the whole `Authorization` header value, a `SecretString`) and `user_id`, and SHALL give the operations as defaults over them, from one list expanded twice (`msgraph_client_methods!`), plus `raw`, running `msgraph_send` on a `MsgraphRequest` the caller built; the async twin's futures SHALL be `Send`. `MsgraphClientError::http_send_error` and `MsgraphSendError::http_send_error` SHALL give the HTTP exchange failure an error comes from (`Connect`, `Net`, or a `Send` reading the response), both walking the source chain with io-http's `http_send_error`, `None` for a failure of Graph's own and `None` for a request refused before any byte of it was sent (`HttpSendError::is_refused`: an unsupported scheme, a URL with no host, a head that cannot be serialised).
 
 #### Scenario: An operation addresses the mailbox owner
 - GIVEN a client whose user id is `alice@example.org`
@@ -48,4 +48,18 @@ The library SHALL log a request URL, and a link Graph issued, as its scheme, hos
 - THEN `http_send_error` gives `None`, on the `MsgraphSendError` as on the `MsgraphClientError` it converts to
 
 ### Requirement: The std client keeps one connection per origin
-`MsgraphClientStd` SHALL answer the requests of `Http` with io-http's `HttpClientStd`, its `HttpLayer` keeping one connection per origin over pimalaya-stream's `NetHost`, opened at the first request and reopened once the server closed it, a read, a connect, a TLS handshake and a write waiting `read_timeout` at most (30 s by default, `MSGRAPH_READ_TIMEOUT`). Building it SHALL open nothing. The crate SHALL pick no TLS provider.
+`MsgraphClientStd` SHALL answer the requests of `Http` with io-http's `HttpClientStd`, its `HttpLayer` keeping one connection per origin over pimalaya-stream's `NetHost`, opened at the first request and reopened once the server closed it, a read, a connect, a TLS handshake and a write waiting `read_timeout` at most (60 s by default, `MSGRAPH_READ_TIMEOUT`, the family's deadline). `MsgraphClientStd::new` SHALL take the header value as a `SecretString` and `MsgraphClientStdOptions`. Building it SHALL open nothing. The crate SHALL pick no TLS provider.
+
+### Requirement: A host never follows a redirect
+A host answering the requests of `Http` SHALL hand a 3xx response back unchanged and SHALL NOT follow it itself: every request carries the `Authorization` of `http_auth`, which following would send to an origin the coroutine never chose. No Graph coroutine asks io-http's `HttpRedirectDecide`; a host answers it to decide a redirect a coroutine asks about. The docs of `MsgraphClient` and `MsgraphClientAsync` SHALL say so, with the profile the host stamps (`HttpYield::set_profile`) and the read deadline `run` owes the coroutines, which read with none of their own.
+
+### Requirement: The operations return their headers
+Every operation of the trait pair SHALL return `MsgraphSendOutput<T>`, the parsed response with its headers, where Gmail's returns the response alone: Graph tells a caller what to do next in its headers (`Retry-After` on a throttled request, the `request-id` to quote to support), which a caller needs on a success as on a failure.
+
+### Requirement: The std client offers HTTP/1.1
+`MsgraphClientStd` SHALL offer `http/1.1` through ALPN, as io-http's `HttpClientStd` does, unless `tls.rustls.alpn` names protocols, which then replace it, and its `Debug` SHALL show no credential.
+
+#### Scenario: Default options
+- GIVEN the default `MsgraphClientStdOptions`
+- WHEN a `MsgraphClientStd` is built
+- THEN its layer offers `http/1.1`

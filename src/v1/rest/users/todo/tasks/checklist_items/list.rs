@@ -6,8 +6,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
@@ -20,19 +21,19 @@ use crate::v1::{
 };
 
 /// One page of checklist items.
-pub type MsgraphChecklistItemsListResponse = MsgraphPage<MsgraphChecklistItem>;
+pub type MsgraphChecklistItemListResponse = MsgraphPage<MsgraphChecklistItem>;
 
 /// Lists the checklist items of a Microsoft To Do task.
 ///
 /// Lists the checklist items of the task `task_id` of the list
 /// `list_id`.
-pub async fn msgraph_checklist_items_list<V: Yields<HttpSend>>(
+pub async fn msgraph_checklist_item_list<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     list_id: &str,
     task_id: &str,
-) -> Result<MsgraphSendOutput<MsgraphChecklistItemsListResponse>, MsgraphSendError> {
+) -> Result<MsgraphSendOutput<MsgraphChecklistItemListResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph checklist items listing");
     trace!("list: {list_id:?}, task: {task_id:?}");
 
@@ -43,7 +44,7 @@ pub async fn msgraph_checklist_items_list<V: Yields<HttpSend>>(
         path_segment(task_id)?
     );
     let url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-    let request = MsgraphRequest::get(auth, url);
+    let request = MsgraphRequest::get(http_auth, url);
 
     let out = msgraph_send(io, request).await?;
     debug!("checklist items listed");

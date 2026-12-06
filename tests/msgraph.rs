@@ -52,23 +52,23 @@ use io_http::{
     rfc9110::request::HttpRequest,
 };
 use io_msgraph::v1::{
-    client::{MsgraphClient, MsgraphClientError, MsgraphClientStd, MsgraphClientStdConnectOptions},
+    client::{MsgraphClient, MsgraphClientError, MsgraphClientStd, MsgraphClientStdOptions},
     field::MsgraphField,
     rest::{
         batch::MsgraphBatchRequest,
         users::{
             calendars::MsgraphCalendar,
             contact_folders::MsgraphContactFolder,
-            contacts::{MsgraphContact, list::MsgraphContactsListParams},
+            contacts::{MsgraphContact, list::MsgraphContactListParams},
             events::{
                 MsgraphDateTimeTimeZone, MsgraphDayOfWeek, MsgraphEvent, MsgraphEventType,
                 MsgraphPatternedRecurrence, MsgraphRecurrencePattern, MsgraphRecurrencePatternType,
-                MsgraphRecurrenceRange, MsgraphRecurrenceRangeType, list::MsgraphEventsListParams,
+                MsgraphRecurrenceRange, MsgraphRecurrenceRangeType, list::MsgraphEventListParams,
             },
             mail_folders::MsgraphMailFolder,
             messages::{
                 MsgraphBodyType, MsgraphEmailAddress, MsgraphImportance, MsgraphItemBody,
-                MsgraphMessage, MsgraphRecipient, list::MsgraphMessagesListParams,
+                MsgraphMessage, MsgraphRecipient, list::MsgraphMessageListParams,
             },
             todo::{
                 lists::{MsgraphTodoList, MsgraphTodoWellknownListName},
@@ -77,6 +77,7 @@ use io_msgraph::v1::{
         },
     },
 };
+use secrecy::SecretString;
 use url::{Url, form_urlencoded};
 
 /// The scope of an app-only Graph token: every application permission
@@ -109,13 +110,13 @@ fn account() {
     assert!(address.contains('@'));
 
     let folders = client
-        .mail_folders_list(&Default::default())
+        .mail_folder_list(&Default::default())
         .expect("mail folders list")
         .response;
     assert!(!folders.value.is_empty(), "a mailbox has mail folders");
 
     let calendars = client
-        .calendars_list(&Default::default())
+        .calendar_list(&Default::default())
         .expect("calendars list")
         .response;
     assert!(
@@ -127,7 +128,7 @@ fn account() {
     );
 
     client
-        .contact_folders_list(&Default::default())
+        .contact_folder_list(&Default::default())
         .expect("contact folders list");
 }
 
@@ -154,7 +155,7 @@ fn mail() {
         |client| {
             mail_folders(client, &folder_id, &name);
             messages(client, &folder_id, &name, &address);
-            messages_delta(client, &folder_id, &name);
+            message_delta(client, &folder_id, &name);
             errors_and_batch(client, &folder_id, &name, &address);
             send(client, &address, &sent_subject);
         },
@@ -180,7 +181,7 @@ fn contacts() {
         |client| {
             contact_folders(client, &folder_id, &name);
             contact_crud(client, &folder_id, &name);
-            contacts_delta(client, &folder_id, &name);
+            contact_delta(client, &folder_id, &name);
         },
         |client| {
             if let Err(err) = client.contact_folder_permanent_delete(&folder_id) {
@@ -205,7 +206,7 @@ fn calendars() {
             single_event(client, &calendar_id, &name);
             events_paging(client, &calendar_id, &name);
             recurring_event(client, &calendar_id, &name);
-            events_delta(client, &calendar_id, &name);
+            event_delta(client, &calendar_id, &name);
         },
         |client| {
             if let Err(err) = client.calendar_permanent_delete(&calendar_id) {
@@ -353,7 +354,7 @@ fn ical_series() {
                 .response;
 
             let mut instances = client
-                .event_instances(&master.id, WINDOW_START, WINDOW_END, &Default::default())
+                .event_instance_list(&master.id, WINDOW_START, WINDOW_END, &Default::default())
                 .expect("series instances")
                 .response
                 .value;
@@ -389,12 +390,12 @@ fn ical_series() {
                 .response;
             // NOTE: an exception needs its originalStart for its
             // RECURRENCE-ID, which the default listing leaves out.
-            let params = MsgraphEventsListParams {
+            let params = MsgraphEventListParams {
                 select: Some(MSGRAPH_EVENT_ICAL_SELECT),
                 ..Default::default()
             };
             let instances = client
-                .event_instances(&master.id, WINDOW_START, WINDOW_END, &params)
+                .event_instance_list(&master.id, WINDOW_START, WINDOW_END, &params)
                 .expect("series instances after edits")
                 .response
                 .value;
@@ -476,7 +477,7 @@ fn ical_instances() {
                 .response
                 .id;
 
-            let params = MsgraphEventsListParams {
+            let params = MsgraphEventListParams {
                 select: Some(MSGRAPH_EVENT_ICAL_SELECT),
                 ..Default::default()
             };
@@ -490,7 +491,7 @@ fn ical_instances() {
                     .expect("series master get")
                     .response;
                 let instances = client
-                    .event_instances(&master_id, WINDOW_START, WINDOW_END, &params)
+                    .event_instance_list(&master_id, WINDOW_START, WINDOW_END, &params)
                     .expect("series instances")
                     .response
                     .value;
@@ -661,14 +662,14 @@ fn ical_series_with_its_instances() {
                 .response
                 .id;
 
-            let params = MsgraphEventsListParams {
+            let params = MsgraphEventListParams {
                 select: Some(MSGRAPH_EVENT_ICAL_SELECT),
                 ..Default::default()
             };
             for change in &series.instances {
                 let (start, end) = &change.window;
                 let instances = client
-                    .event_instances(&master_id, start, end, &params)
+                    .event_instance_list(&master_id, start, end, &params)
                     .expect("instances in the window of a change")
                     .response
                     .value;
@@ -698,7 +699,7 @@ fn ical_series_with_its_instances() {
                 .expect("series master get")
                 .response;
             let instances = client
-                .event_instances(&master_id, WINDOW_START, WINDOW_END, &params)
+                .event_instance_list(&master_id, WINDOW_START, WINDOW_END, &params)
                 .expect("series instances")
                 .response
                 .value;
@@ -787,14 +788,14 @@ fn ical_instance_windows() {
                 .expect("the series bounds read");
             assert_eq!(windows.len(), 3, "ten years in three windows: {windows:?}");
 
-            let params = MsgraphEventsListParams {
+            let params = MsgraphEventListParams {
                 select: Some("id,start"),
                 ..Default::default()
             };
             let mut ids = Vec::new();
             for (start, end) in &windows {
                 let mut page = client
-                    .event_instances(&master.id, start, end, &params)
+                    .event_instance_list(&master.id, start, end, &params)
                     .unwrap_or_else(|err| panic!("instances from {start} to {end}: {err:?}"))
                     .response;
                 ids.append(&mut page.value);
@@ -812,7 +813,7 @@ fn ical_instance_windows() {
             assert_eq!(ids.len(), expected, "every Monday of the range, once");
 
             let (start, end) = (&windows[0].0, &windows[windows.len() - 1].1);
-            let status = match client.event_instances(&master.id, start, end, &params) {
+            let status = match client.event_instance_list(&master.id, start, end, &params) {
                 Err(MsgraphClientError::Send(err)) => err.api().map(|err| err.status),
                 _ => None,
             };
@@ -909,7 +910,7 @@ fn todo() {
         |client| {
             todo_list_metadata(client, &list_id, &name);
             todo_task_crud(client, &list_id, &name);
-            todo_tasks_delta(client, &list_id, &name);
+            todo_task_delta(client, &list_id, &name);
         },
         |client| {
             if let Err(err) = client.todo_list_delete(&list_id) {
@@ -1113,7 +1114,7 @@ fn mail_folders(client: &mut MsgraphClientStd, folder_id: &str, name: &str) {
         .expect("mail folder copy");
 
     let children = client
-        .mail_child_folders_list(folder_id, &Default::default())
+        .mail_child_folder_list(folder_id, &Default::default())
         .expect("mail child folders list")
         .response;
     assert_eq!(
@@ -1202,7 +1203,7 @@ fn messages(client: &mut MsgraphClientStd, folder_id: &str, name: &str, address:
         .expect("attachment create")
         .response;
     let attachments = client
-        .attachments_list(&message.id)
+        .attachment_list(&message.id)
         .expect("attachments list")
         .response;
     assert!(attachments.value.iter().any(|a| a.id == attachment.id));
@@ -1238,9 +1239,9 @@ fn messages(client: &mut MsgraphClientStd, folder_id: &str, name: &str, address:
         .expect("message move back");
 
     let listed = client
-        .messages_list(
+        .message_list(
             Some(folder_id),
-            &MsgraphMessagesListParams {
+            &MsgraphMessageListParams {
                 top: Some(10),
                 ..Default::default()
             },
@@ -1258,14 +1259,14 @@ fn messages(client: &mut MsgraphClientStd, folder_id: &str, name: &str, address:
 
 /// One delta round over the test folder, then a change caught by the
 /// next round from its delta link.
-fn messages_delta(client: &mut MsgraphClientStd, folder_id: &str, name: &str) {
+fn message_delta(client: &mut MsgraphClientStd, folder_id: &str, name: &str) {
     let mut page = client
-        .messages_delta(Some(folder_id), None)
+        .message_delta(Some(folder_id), None)
         .expect("messages delta")
         .response;
     while let Some(next) = page.next_link.clone() {
         page = client
-            .messages_delta_from_link(&next)
+            .message_delta_from_link(&next)
             .expect("messages delta page")
             .response;
     }
@@ -1285,7 +1286,7 @@ fn messages_delta(client: &mut MsgraphClientStd, folder_id: &str, name: &str) {
 
     eventually("the delta lists the new message", || {
         let page = client
-            .messages_delta_from_link(&delta_link)
+            .message_delta_from_link(&delta_link)
             .expect("messages delta from link")
             .response;
         page.value
@@ -1411,14 +1412,14 @@ fn sweep(client: &mut MsgraphClientStd, subject: &str) {
 /// The ids of the messages of a well-known folder bearing `subject`.
 fn with_subject(client: &mut MsgraphClientStd, folder: &str, subject: &str) -> Vec<String> {
     let filter = format!("subject eq '{subject}'");
-    let params = MsgraphMessagesListParams {
+    let params = MsgraphMessageListParams {
         top: Some(25),
         filter: Some(&filter),
         select: Some("id"),
         ..Default::default()
     };
 
-    match client.messages_list(Some(folder), &params) {
+    match client.message_list(Some(folder), &params) {
         Ok(listed) => listed.response.value.into_iter().map(|m| m.id).collect(),
         Err(err) => {
             eprintln!("WARNING: could not list {folder} for `{subject}`: {err:?}");
@@ -1462,7 +1463,7 @@ fn contact_folders(client: &mut MsgraphClientStd, folder_id: &str, name: &str) {
     assert_eq!(updated.display_name, renamed);
 
     let children = client
-        .contact_child_folders_list(folder_id, &Default::default())
+        .contact_child_folder_list(folder_id, &Default::default())
         .expect("contact child folders list")
         .response;
     assert!(children.value.is_empty(), "a fresh folder has no child");
@@ -1514,9 +1515,9 @@ fn contact_crud(client: &mut MsgraphClientStd, folder_id: &str, name: &str) {
     assert_eq!(updated.surname.as_deref(), Some("Renamed"));
 
     let listed = client
-        .contacts_list(
+        .contact_list(
             Some(folder_id),
-            &MsgraphContactsListParams {
+            &MsgraphContactListParams {
                 top: Some(10),
                 ..Default::default()
             },
@@ -1530,14 +1531,14 @@ fn contact_crud(client: &mut MsgraphClientStd, folder_id: &str, name: &str) {
 
 /// One delta round over the test folder, then a create caught by the
 /// next round from its delta link.
-fn contacts_delta(client: &mut MsgraphClientStd, folder_id: &str, name: &str) {
+fn contact_delta(client: &mut MsgraphClientStd, folder_id: &str, name: &str) {
     let mut page = client
-        .contacts_delta(Some(folder_id), None)
+        .contact_delta(Some(folder_id), None)
         .expect("contacts delta")
         .response;
     while let Some(next) = page.next_link.clone() {
         page = client
-            .contacts_delta_from_link(&next)
+            .contact_delta_from_link(&next)
             .expect("contacts delta page")
             .response;
     }
@@ -1556,7 +1557,7 @@ fn contacts_delta(client: &mut MsgraphClientStd, folder_id: &str, name: &str) {
 
     eventually("the delta lists the new contact", || {
         let page = client
-            .contacts_delta_from_link(&delta_link)
+            .contact_delta_from_link(&delta_link)
             .expect("contacts delta from link")
             .response;
         page.value
@@ -1601,7 +1602,7 @@ fn calendar_metadata(client: &mut MsgraphClientStd, calendar_id: &str, name: &st
     assert_eq!(updated.color.as_deref(), Some("lightGreen"));
 
     let listed = client
-        .calendars_list(&Default::default())
+        .calendar_list(&Default::default())
         .expect("calendars list")
         .response;
     assert!(listed.value.iter().any(|c| c.id == calendar_id));
@@ -1652,7 +1653,7 @@ fn single_event(client: &mut MsgraphClientStd, calendar_id: &str, name: &str) {
     );
 
     let listed = client
-        .events_list(Some(calendar_id), &Default::default())
+        .event_list(Some(calendar_id), &Default::default())
         .expect("events list")
         .response;
     assert!(listed.value.iter().any(|e| e.id == event.id));
@@ -1691,12 +1692,12 @@ fn events_paging(client: &mut MsgraphClientStd, calendar_id: &str, name: &str) {
         created.push(event.id);
     }
 
-    let params = MsgraphEventsListParams {
+    let params = MsgraphEventListParams {
         top: Some(1),
         ..Default::default()
     };
     let mut page = client
-        .events_list(Some(calendar_id), &params)
+        .event_list(Some(calendar_id), &params)
         .expect("events list, first page")
         .response;
     assert_eq!(page.value.len(), 1, "one event per page");
@@ -1704,7 +1705,7 @@ fn events_paging(client: &mut MsgraphClientStd, calendar_id: &str, name: &str) {
     let mut seen: Vec<String> = page.value.drain(..).map(|event| event.id).collect();
     while let Some(next) = page.next_link.take() {
         page = client
-            .events_list_from_link(&next)
+            .event_list_from_link(&next)
             .expect("events list, next page")
             .response;
         seen.extend(page.value.drain(..).map(|event| event.id));
@@ -1735,7 +1736,7 @@ fn recurring_event(client: &mut MsgraphClientStd, calendar_id: &str, name: &str)
         .response;
 
     let instances = client
-        .event_instances(&master.id, WINDOW_START, WINDOW_END, &Default::default())
+        .event_instance_list(&master.id, WINDOW_START, WINDOW_END, &Default::default())
         .expect("event instances")
         .response;
     assert_eq!(instances.value.len(), 3, "three weekly instances");
@@ -1764,7 +1765,7 @@ fn recurring_event(client: &mut MsgraphClientStd, calendar_id: &str, name: &str)
         .expect("instance delete");
 
     let instances = client
-        .event_instances(&master.id, WINDOW_START, WINDOW_END, &Default::default())
+        .event_instance_list(&master.id, WINDOW_START, WINDOW_END, &Default::default())
         .expect("event instances after edits")
         .response;
     assert_eq!(instances.value.len(), 2, "the cancelled instance is gone");
@@ -1802,14 +1803,14 @@ fn recurring_event(client: &mut MsgraphClientStd, calendar_id: &str, name: &str)
 
 /// One delta round over the calendar window, then a create caught by
 /// the next round from its delta link.
-fn events_delta(client: &mut MsgraphClientStd, calendar_id: &str, name: &str) {
+fn event_delta(client: &mut MsgraphClientStd, calendar_id: &str, name: &str) {
     let mut page = client
-        .events_delta(Some(calendar_id), WINDOW_START, WINDOW_END)
+        .event_delta(Some(calendar_id), WINDOW_START, WINDOW_END)
         .expect("events delta")
         .response;
     while let Some(next) = page.next_link.clone() {
         page = client
-            .events_delta_from_link(&next)
+            .event_delta_from_link(&next)
             .expect("events delta page")
             .response;
     }
@@ -1830,7 +1831,7 @@ fn events_delta(client: &mut MsgraphClientStd, calendar_id: &str, name: &str) {
 
     eventually("the delta lists the new event", || {
         let page = client
-            .events_delta_from_link(&delta_link)
+            .event_delta_from_link(&delta_link)
             .expect("events delta from link")
             .response;
         page.value.iter().any(|delta| delta.event.id == created.id)
@@ -1877,27 +1878,24 @@ fn todo_list_metadata(client: &mut MsgraphClientStd, list_id: &str, name: &str) 
     assert_eq!(updated.display_name.as_deref(), Some(renamed.as_str()));
 
     let mut listed = client
-        .todo_lists_list(&Default::default())
+        .todo_list_list(&Default::default())
         .expect("todo lists list")
         .response;
     let mut found = listed.value.iter().any(|list| list.id == list_id);
     while let (false, Some(next)) = (found, listed.next_link.clone()) {
         listed = client
-            .todo_lists_list_from_link(&next)
+            .todo_list_list_from_link(&next)
             .expect("todo lists list page")
             .response;
         found = listed.value.iter().any(|list| list.id == list_id);
     }
     assert!(found, "the listing holds the list");
 
-    let mut page = client
-        .todo_lists_delta()
-        .expect("todo lists delta")
-        .response;
+    let mut page = client.todo_list_delta().expect("todo lists delta").response;
     let mut found = page.value.iter().any(|delta| delta.list.id == list_id);
     while let Some(next) = page.next_link.clone() {
         page = client
-            .todo_lists_delta_from_link(&next)
+            .todo_list_delta_from_link(&next)
             .expect("todo lists delta page")
             .response;
         found |= page.value.iter().any(|delta| delta.list.id == list_id);
@@ -1977,13 +1975,13 @@ fn todo_task_crud(client: &mut MsgraphClientStd, list_id: &str, name: &str) {
     assert_ne!(updated.etag, created.etag, "an edit moves the etag");
 
     let listed = client
-        .todo_tasks_list(list_id, &Default::default())
+        .todo_task_list(list_id, &Default::default())
         .expect("todo tasks list")
         .response;
     assert!(listed.value.iter().any(|task| task.id == created.id));
 
     let items = client
-        .checklist_items_list(list_id, &created.id)
+        .checklist_item_list(list_id, &created.id)
         .expect("checklist items list")
         .response;
     assert!(items.value.is_empty());
@@ -2002,14 +2000,14 @@ fn todo_task_crud(client: &mut MsgraphClientStd, list_id: &str, name: &str) {
 
 /// A tasks delta round, then the next one listing a created task and its
 /// removal.
-fn todo_tasks_delta(client: &mut MsgraphClientStd, list_id: &str, name: &str) {
+fn todo_task_delta(client: &mut MsgraphClientStd, list_id: &str, name: &str) {
     let mut page = client
-        .todo_tasks_delta(list_id, None)
+        .todo_task_delta(list_id, None)
         .expect("todo tasks delta")
         .response;
     while let Some(next) = page.next_link.clone() {
         page = client
-            .todo_tasks_delta_from_link(&next)
+            .todo_task_delta_from_link(&next)
             .expect("todo tasks delta page")
             .response;
     }
@@ -2029,7 +2027,7 @@ fn todo_tasks_delta(client: &mut MsgraphClientStd, list_id: &str, name: &str) {
     let mut next_round = None;
     eventually("the delta lists the new task", || {
         let page = client
-            .todo_tasks_delta_from_link(&delta_link)
+            .todo_task_delta_from_link(&delta_link)
             .expect("todo tasks delta from link")
             .response;
         next_round = page.delta_link.clone();
@@ -2043,7 +2041,7 @@ fn todo_tasks_delta(client: &mut MsgraphClientStd, list_id: &str, name: &str) {
 
     eventually("the delta lists the removal", || {
         let page = client
-            .todo_tasks_delta_from_link(&next_round)
+            .todo_task_delta_from_link(&next_round)
             .expect("todo tasks delta after the removal")
             .response;
         page.value.iter().any(|delta| {
@@ -2310,12 +2308,12 @@ fn connect() -> MsgraphClientStd {
     env_logger::try_init().ok();
 
     let (token, default_user) = token();
-    let options = MsgraphClientStdConnectOptions {
+    let options = MsgraphClientStdOptions {
         user_id: env::var("MSGRAPH_USER_ID").unwrap_or_else(|_| String::from(default_user)),
         ..Default::default()
     };
 
-    MsgraphClientStd::new(token, options)
+    MsgraphClientStd::new(SecretString::from(format!("Bearer {token}")), options)
 }
 
 /// The access token, and the mailbox it acts on unless

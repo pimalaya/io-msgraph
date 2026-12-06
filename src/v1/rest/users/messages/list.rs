@@ -6,8 +6,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
@@ -22,11 +23,11 @@ use crate::v1::{
 };
 
 /// One page of messages, with their count when `$count` asked for it.
-pub type MsgraphMessagesListResponse = MsgraphPage<MsgraphMessage>;
+pub type MsgraphMessageListResponse = MsgraphPage<MsgraphMessage>;
 
 /// OData query parameters for listing messages.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub struct MsgraphMessagesListParams<'a> {
+pub struct MsgraphMessageListParams<'a> {
     /// Maximum number of messages per page (`$top`).
     #[serde(rename = "$top")]
     pub top: Option<u32>,
@@ -65,14 +66,14 @@ pub struct MsgraphMessagesListParams<'a> {
 /// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
 /// across pages: ask it again on every page request, the ones built
 /// from an `@odata.nextLink` included.
-pub async fn msgraph_messages_list<V: Yields<HttpSend>>(
+pub async fn msgraph_message_list<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     folder: Option<&str>,
-    params: &MsgraphMessagesListParams<'_>,
+    params: &MsgraphMessageListParams<'_>,
     max_page_size: Option<u32>,
-) -> Result<MsgraphSendOutput<MsgraphMessagesListResponse>, MsgraphSendError> {
+) -> Result<MsgraphSendOutput<MsgraphMessageListResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph messages listing");
     trace!("folder: {folder:?}");
     trace!("params: {params:?}");
@@ -85,7 +86,7 @@ pub async fn msgraph_messages_list<V: Yields<HttpSend>>(
     let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
     url.query_pairs_mut().extend_pairs(to_query_pairs(params));
 
-    let request = MsgraphRequest::get(auth, url).max_page_size_opt(max_page_size);
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 
     let out = msgraph_send(io, request).await?;
     debug!("messages listed");
@@ -95,12 +96,12 @@ pub async fn msgraph_messages_list<V: Yields<HttpSend>>(
 
 #[cfg(test)]
 mod tests {
-    use crate::v1::rest::users::messages::list::MsgraphMessagesListResponse;
+    use crate::v1::rest::users::messages::list::MsgraphMessageListResponse;
 
     #[test]
     fn a_counted_page_carries_its_count() {
         let body = r#"{"@odata.count":3,"value":[]}"#;
-        let page: MsgraphMessagesListResponse = serde_json::from_str(body).unwrap();
+        let page: MsgraphMessageListResponse = serde_json::from_str(body).unwrap();
         assert_eq!(page.count, Some(3));
     }
 }

@@ -4,10 +4,10 @@
 //! [`msgraph_send_bytes`] does the same for the `$value` endpoints, whose
 //! body is the raw content.
 //!
-//! A request is a [`MsgraphRequest`]: the HTTP request, its bearer token
-//! and its JSON headers set. A redirect is never followed: a 3xx fails
-//! with [`MsgraphSendError::UnexpectedRedirect`], before the credential
-//! could reach another origin.
+//! A request is a [`MsgraphRequest`]: the HTTP request, its
+//! `Authorization` and its JSON headers set. A redirect is never
+//! followed: a 3xx fails with [`MsgraphSendError::UnexpectedRedirect`],
+//! before the credential could reach another origin.
 //!
 //! Microsoft Graph reference:
 //! <https://learn.microsoft.com/en-us/graph/api/overview>.
@@ -22,10 +22,10 @@ use alloc::{
 };
 
 use io_free::{io::Io, net::NetProfile, vocab::Yields};
+use io_http::rfc3986::redact::HttpUrlLog;
 use io_http::{
-    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
+    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send, http_send_error},
     rfc3986::path::{HttpUrlBuildError, http_url_build},
-    rfc6750::bearer::HttpAuthBearer,
     rfc9110::{
         request::HttpRequest,
         response::HttpResponse,
@@ -34,6 +34,7 @@ use io_http::{
     rfc9112::send::Http11SendError,
 };
 use log::{debug, trace};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use url::Url;
@@ -77,42 +78,6 @@ pub fn path_segment(raw: &str) -> Result<String, MsgraphSendError> {
     Ok(segment.into())
 }
 
-/// The URL a log line or an error message may show: scheme, host, port
-/// and path, never its userinfo, query or fragment.
-///
-/// A link Graph issued carries its paging or delta token in its query.
-/// The text is read as written, so that a link that does not parse shows
-/// the same way: the authority ends at the first `/` past the scheme, the
-/// userinfo at the last `@` in it.
-pub(crate) struct MsgraphUrlLog<'a>(pub(crate) &'a str);
-
-impl fmt::Display for MsgraphUrlLog<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let url = self.0.split(['?', '#']).next().unwrap_or_default();
-
-        let (scheme, rest) = match url.split_once("://") {
-            Some((scheme, rest)) => (Some(scheme), rest),
-            None => (None, url),
-        };
-
-        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
-
-        match scheme {
-            Some(scheme) => write!(f, "{scheme}://{host}{path}"),
-            None => write!(f, "{host}{path}"),
-        }
-    }
-}
-
-impl fmt::Debug for MsgraphUrlLog<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "\"{self}\"")
-    }
-}
-
 /// Marker for endpoints that return an empty body (DELETE, sendMail,
 /// send draft); deserialises from anything, including nothing.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
@@ -131,8 +96,9 @@ impl<'de> Deserialize<'de> for MsgraphNoResponse {
 /// Error returned by [`msgraph_send`], [`msgraph_send_bytes`] and every
 /// coroutine built on them.
 ///
-/// Neither its message nor its [`fmt::Debug`] shows the userinfo, the
-/// query or the fragment of a redirect URL.
+/// Its message and its [`fmt::Debug`] show a redirect URL as io-http's
+/// `HttpUrlLog` does: its userinfo marked, its query values redacted, no
+/// fragment.
 #[derive(Error)]
 pub enum MsgraphSendError {
     /// The HTTP exchange failed: the connection could not be opened
@@ -164,7 +130,7 @@ pub enum MsgraphSendError {
     /// followed.
     #[error(
         "Microsoft Graph server returned an unexpected redirect to {}",
-        MsgraphUrlLog(.0.as_str())
+        HttpUrlLog(.0.as_str())
     )]
     UnexpectedRedirect(Url),
 }
@@ -179,7 +145,7 @@ impl fmt::Debug for MsgraphSendError {
             Self::InvalidRequest(reason) => f.debug_tuple("InvalidRequest").field(reason).finish(),
             Self::Api(err) => f.debug_tuple("Api").field(err).finish(),
             Self::UnexpectedRedirect(url) => {
-                let url = MsgraphUrlLog(url.as_str());
+                let url = HttpUrlLog(url.as_str());
                 let url = format_args!("{url}");
                 f.debug_tuple("UnexpectedRedirect").field(&url).finish()
             }
@@ -227,12 +193,10 @@ impl MsgraphSendError {
     ///
     /// `None` for every other variant, and for a request refused before
     /// any byte of it was sent ([`HttpSendError::is_refused`]), which
-    /// fails the same way when sent again.
+    /// fails the same way when sent again: io-http's
+    /// [`http_send_error`] over the source chain.
     pub fn http_send_error(&self) -> Option<&HttpSendError> {
-        match self {
-            Self::Send(err) if !err.is_refused() => Some(err),
-            _ => None,
-        }
+        http_send_error(self)
     }
 
     /// The HTTP status of an [`Api`](Self::Api) error, `None` for
@@ -391,54 +355,54 @@ pub struct MsgraphRequest {
 
 impl MsgraphRequest {
     /// Builds a GET request for the given URL.
-    pub fn get(auth: &HttpAuthBearer, url: Url) -> Self {
-        Self::with_method(auth, "GET", url, None, Vec::new())
+    pub fn get(http_auth: &SecretString, url: Url) -> Self {
+        Self::with_method(http_auth, "GET", url, None, Vec::new())
     }
 
     /// Builds a DELETE request for the given URL.
-    pub fn delete(auth: &HttpAuthBearer, url: Url) -> Self {
-        Self::with_method(auth, "DELETE", url, None, Vec::new())
+    pub fn delete(http_auth: &SecretString, url: Url) -> Self {
+        Self::with_method(http_auth, "DELETE", url, None, Vec::new())
     }
 
     /// Builds a POST request with a JSON body.
     pub fn post_json<B: Serialize>(
-        auth: &HttpAuthBearer,
+        http_auth: &SecretString,
         url: Url,
         body: &B,
     ) -> Result<Self, MsgraphSendError> {
         let body = serde_json::to_vec(body).map_err(MsgraphSendError::SerializeRequest)?;
         let json = Some("application/json");
-        Ok(Self::with_method(auth, "POST", url, json, body))
+        Ok(Self::with_method(http_auth, "POST", url, json, body))
     }
 
     /// Builds a PATCH request with a JSON body.
     pub fn patch_json<B: Serialize>(
-        auth: &HttpAuthBearer,
+        http_auth: &SecretString,
         url: Url,
         body: &B,
     ) -> Result<Self, MsgraphSendError> {
         let body = serde_json::to_vec(body).map_err(MsgraphSendError::SerializeRequest)?;
         let json = Some("application/json");
-        Ok(Self::with_method(auth, "PATCH", url, json, body))
+        Ok(Self::with_method(http_auth, "PATCH", url, json, body))
     }
 
     /// Builds a POST request with a text/plain body.
-    pub fn post_text(auth: &HttpAuthBearer, url: Url, body: Vec<u8>) -> Self {
-        Self::with_method(auth, "POST", url, Some("text/plain"), body)
+    pub fn post_text(http_auth: &SecretString, url: Url, body: Vec<u8>) -> Self {
+        Self::with_method(http_auth, "POST", url, Some("text/plain"), body)
     }
 
     /// Builds a GET request for a `$value` endpoint, whose answer is the
     /// raw content rather than JSON: it asks no JSON, and goes through
     /// [`msgraph_send_bytes`].
-    pub fn get_bytes(auth: &HttpAuthBearer, url: Url) -> Self {
-        let request = HttpRequest::get(url).header("Authorization", auth.to_authorization());
+    pub fn get_bytes(http_auth: &SecretString, url: Url) -> Self {
+        let request = HttpRequest::get(url).header("Authorization", http_auth.expose_secret());
         Self { request }
     }
 
     /// Builds a request with an arbitrary method, content type and body,
     /// asking a JSON answer.
     pub fn with_method(
-        auth: &HttpAuthBearer,
+        http_auth: &SecretString,
         method: &str,
         url: Url,
         content_type: Option<&str>,
@@ -446,7 +410,7 @@ impl MsgraphRequest {
     ) -> Self {
         let mut request = HttpRequest::get(url)
             .header("Accept", "application/json")
-            .header("Authorization", auth.to_authorization())
+            .header("Authorization", http_auth.expose_secret())
             .body(body);
 
         if let Some(content_type) = content_type {
@@ -546,7 +510,7 @@ async fn msgraph_exchange<V: Yields<HttpSend>>(
 
     debug!("send microsoft graph request");
     trace!("method: {method}");
-    trace!("url: {}", MsgraphUrlLog(url.as_str()));
+    trace!("url: {}", HttpUrlLog(url.as_str()));
 
     let params = HttpSendParams {
         request,
@@ -629,19 +593,19 @@ mod tests {
 
     use io_free::{io::Io, net::NetError};
     use io_http::{
-        coroutine::{Http, HttpSendError},
-        rfc6750::bearer::HttpAuthBearer,
+        coroutine::{Http, HttpSendError, HttpYield},
         rfc9110::{request::HttpRequestError, send::HTTP_DEFAULT_MAX_BODY_LEN},
         rfc9112::send::Http11SendError,
     };
+    use secrecy::SecretString;
     use serde_json::Value;
     use url::Url;
 
     use crate::{
         script::*,
         v1::send::{
-            MsgraphRequest, MsgraphSendError, MsgraphUrlLog, msgraph_send, msgraph_send_bytes,
-            path_segment, user_path,
+            MsgraphRequest, MsgraphSendError, msgraph_send, msgraph_send_bytes, path_segment,
+            user_path,
         },
     };
 
@@ -649,7 +613,7 @@ mod tests {
 
     fn request() -> MsgraphRequest {
         let url = Url::parse("https://graph.microsoft.com/v1.0/me").unwrap();
-        MsgraphRequest::get(&HttpAuthBearer::new("t"), url)
+        MsgraphRequest::get(&SecretString::from("Bearer t"), url)
     }
 
     #[test]
@@ -681,7 +645,9 @@ mod tests {
         let run = script(msgraph_send::<_, Value>(IO, request()), vec![ok(b"{}")]);
         run.output.as_ref().unwrap();
 
-        let [ask] = run.sends().try_into().unwrap();
+        let [HttpYield::Send(ask)] = &run.asked[..] else {
+            panic!("expected one send");
+        };
         assert_eq!(ask.max_body_len, HTTP_DEFAULT_MAX_BODY_LEN);
         assert_eq!(ask.profile, Default::default());
         assert_eq!(ask.request.method, "GET");
@@ -690,7 +656,7 @@ mod tests {
     #[test]
     fn a_redirect_fails_with_its_url_kept_out_of_the_message() {
         let location = "https://alice:hunter2@other.example.com/v1.0/me?token=s3cr3t";
-        let reply = send_with(302, &[("Location", location)], b"");
+        let reply = send_with(302, &[("Location", location)]);
         let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
 
         let err = run.output.unwrap_err();
@@ -698,7 +664,9 @@ mod tests {
         for shown in [err.to_string(), format!("{err:?}")] {
             assert!(!shown.contains("hunter2"), "{shown}");
             assert!(!shown.contains("s3cr3t"), "{shown}");
-            assert!(shown.contains("https://other.example.com/v1.0/me"));
+            assert!(
+                shown.contains("https://[REDACTED]@other.example.com/v1.0/me?token=[REDACTED]")
+            );
         }
 
         assert!(matches!(
@@ -709,7 +677,7 @@ mod tests {
 
     #[test]
     fn a_redirect_without_a_location_reads_as_an_api_error() {
-        let reply = send_with(302, &[], b"");
+        let reply = send_with(302, &[]);
         let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
         assert_eq!(run.output.unwrap_err().status(), Some(302));
     }
@@ -739,20 +707,16 @@ mod tests {
 
     #[test]
     fn a_raw_body_is_bounded_by_its_caller() {
-        let request = MsgraphRequest::get_bytes(&HttpAuthBearer::new("t"), request().request.url);
+        let request =
+            MsgraphRequest::get_bytes(&SecretString::from("Bearer t"), request().request.url);
         let run = script(msgraph_send_bytes(IO, request, 7), vec![ok(b"raw")]);
         assert_eq!(run.output.as_ref().unwrap().response, b"raw");
 
-        let [ask] = run.sends().try_into().unwrap();
+        let [HttpYield::Send(ask)] = &run.asked[..] else {
+            panic!("expected one send");
+        };
         assert_eq!(ask.max_body_len, 7);
         let accept = ask.request.headers.iter().any(|(name, _)| name == "Accept");
         assert!(!accept);
-    }
-
-    #[test]
-    fn a_logged_url_keeps_no_userinfo_nor_query() {
-        let url = "https://u:p@graph.microsoft.com/v1.0/me/messages/delta?$deltatoken=s3cr3t#f";
-        let shown = MsgraphUrlLog(url).to_string();
-        assert_eq!(shown, "https://graph.microsoft.com/v1.0/me/messages/delta");
     }
 }

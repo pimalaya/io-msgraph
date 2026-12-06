@@ -5,8 +5,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
@@ -22,7 +23,7 @@ use crate::v1::{
 /// Creates `folder`, whose `display_name` must not be empty.
 pub async fn msgraph_mail_folder_create<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     folder: &MsgraphMailFolder,
 ) -> Result<MsgraphSendOutput<MsgraphMailFolder>, MsgraphSendError> {
@@ -36,7 +37,7 @@ pub async fn msgraph_mail_folder_create<V: Yields<HttpSend>>(
 
     let user = user_path(user_id)?;
     let url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/mailFolders"))?;
-    let request = MsgraphRequest::post_json(auth, url, folder)?;
+    let request = MsgraphRequest::post_json(http_auth, url, folder)?;
 
     let out = msgraph_send(io, request).await?;
     debug!("mail folder created");

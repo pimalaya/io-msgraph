@@ -31,4 +31,4 @@ A 3xx answer that redirects (301, 302, 303, 307, 308 with a location, `HttpRedir
 #### Scenario: A redirect to another host
 - GIVEN an answer `302` to `https://alice:hunter2@other.example.com/v1.0/me?token=s3cr3t`
 - WHEN `msgraph_send` reads it
-- THEN it fails with `UnexpectedRedirect` holding that URL, whose message and `Debug` show `https://other.example.com/v1.0/me` only
+- THEN it fails with `UnexpectedRedirect` holding that URL, whose message and `Debug` show `https://[REDACTED]@other.example.com/v1.0/me?token=[REDACTED]`

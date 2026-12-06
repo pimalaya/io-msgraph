@@ -14,8 +14,10 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
+use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -23,8 +25,8 @@ use crate::v1::{
     page::{MsgraphPage, link_url},
     rest::users::{contacts::delta::MsgraphRemoved, todo::tasks::MsgraphTodoTask},
     send::{
-        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, MsgraphUrlLog,
-        msgraph_send, path_segment, user_path,
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
@@ -32,7 +34,7 @@ use crate::v1::{
 ///
 /// More pages follow through `next_link`; the round ends when
 /// `delta_link` arrives (the token of the next round).
-pub type MsgraphTodoTasksDeltaResponse = MsgraphPage<MsgraphTodoTaskDelta>;
+pub type MsgraphTodoTaskDeltaResponse = MsgraphPage<MsgraphTodoTaskDelta>;
 
 /// One task row of a delta page: the task (only its id when the row is
 /// a removal), plus the `@removed` marker.
@@ -47,7 +49,7 @@ pub struct MsgraphTodoTaskDelta {
 }
 
 /// Starts a delta round over the tasks of the list `list_id`;
-/// [`msgraph_todo_tasks_delta_from_link`] continues it.
+/// [`msgraph_todo_task_delta_from_link`] continues it.
 ///
 /// `select` trims each row to the named properties (the id always
 /// rides along).
@@ -57,14 +59,14 @@ pub struct MsgraphTodoTaskDelta {
 /// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
 /// across pages: ask it again on every page request, the ones built
 /// from an `@odata.nextLink` included.
-pub async fn msgraph_todo_tasks_delta<V: Yields<HttpSend>>(
+pub async fn msgraph_todo_task_delta<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     list_id: &str,
     select: Option<&str>,
     max_page_size: Option<u32>,
-) -> Result<MsgraphSendOutput<MsgraphTodoTasksDeltaResponse>, MsgraphSendError> {
+) -> Result<MsgraphSendOutput<MsgraphTodoTaskDeltaResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph to do tasks delta");
     trace!("list: {list_id:?}, select: {select:?}");
 
@@ -75,7 +77,7 @@ pub async fn msgraph_todo_tasks_delta<V: Yields<HttpSend>>(
         url.query_pairs_mut().append_pair("$select", select);
     }
 
-    let request = MsgraphRequest::get(auth, url).max_page_size_opt(max_page_size);
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 
     let out = msgraph_send(io, request).await?;
     debug!("to do tasks delta page received");
@@ -92,17 +94,17 @@ pub async fn msgraph_todo_tasks_delta<V: Yields<HttpSend>>(
 /// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
 /// across pages: ask it again on every page request, the ones built
 /// from an `@odata.nextLink` included.
-pub async fn msgraph_todo_tasks_delta_from_link<V: Yields<HttpSend>>(
+pub async fn msgraph_todo_task_delta_from_link<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     link: &str,
     max_page_size: Option<u32>,
-) -> Result<MsgraphSendOutput<MsgraphTodoTasksDeltaResponse>, MsgraphSendError> {
+) -> Result<MsgraphSendOutput<MsgraphTodoTaskDeltaResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph to do tasks delta from link");
-    trace!("link: {}", MsgraphUrlLog(link));
+    trace!("link: {}", HttpUrlLog(link));
 
     let url = link_url(link)?;
-    let request = MsgraphRequest::get(auth, url).max_page_size_opt(max_page_size);
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 
     let out = msgraph_send(io, request).await?;
     debug!("to do tasks delta page received");

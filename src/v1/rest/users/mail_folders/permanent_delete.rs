@@ -10,8 +10,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::send::{
@@ -24,7 +25,7 @@ use crate::v1::send::{
 /// Permanently deletes the mail folder `id`.
 pub async fn msgraph_mail_folder_permanent_delete<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     id: &str,
 ) -> Result<MsgraphSendOutput<MsgraphNoResponse>, MsgraphSendError> {
@@ -37,7 +38,8 @@ pub async fn msgraph_mail_folder_permanent_delete<V: Yields<HttpSend>>(
         path_segment(id)?
     ))?;
     let body = b"{}".to_vec();
-    let request = MsgraphRequest::with_method(auth, "POST", url, Some("application/json"), body);
+    let request =
+        MsgraphRequest::with_method(http_auth, "POST", url, Some("application/json"), body);
 
     let out = msgraph_send(io, request).await?;
     debug!("mail folder permanently deleted");

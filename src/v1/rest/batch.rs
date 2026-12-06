@@ -14,8 +14,10 @@ use alloc::{
 
 use base64_codec::codec::Base64Codec;
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
+use io_http::rfc3986::redact::HttpUrlLog;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::{
     Deserialize, Serialize,
     de::{DeserializeOwned, Error as _},
@@ -25,7 +27,7 @@ use url::Url;
 
 use crate::v1::send::{
     MSGRAPH_API_BASE, MsgraphApiError, MsgraphRequest, MsgraphSendError, MsgraphSendOutput,
-    MsgraphUrlLog, msgraph_send,
+    msgraph_send,
 };
 
 /// Maximum number of requests Graph accepts in one batch.
@@ -62,7 +64,7 @@ impl fmt::Debug for MsgraphBatchRequest {
         f.debug_struct("MsgraphBatchRequest")
             .field("id", &self.id)
             .field("method", &self.method)
-            .field("url", &MsgraphUrlLog(&self.url))
+            .field("url", &HttpUrlLog(&self.url))
             .field("headers", &self.headers)
             .field("body", &self.body)
             .field("depends_on", &self.depends_on)
@@ -103,7 +105,7 @@ impl fmt::Debug for MsgraphBatchResponse {
 const MSGRAPH_LINK_KEYS: [&str; 2] = ["@odata.nextLink", "@odata.deltaLink"];
 
 /// Debug view of an inner response body: the links of a page it holds
-/// shown as [`MsgraphUrlLog`] shows them, without the token in their
+/// shown as [`HttpUrlLog`] shows them, without the token in their
 /// query.
 struct MsgraphBatchBodyLog<'a>(&'a Value);
 
@@ -124,7 +126,7 @@ impl fmt::Debug for MsgraphBatchBodyLog<'_> {
 
         for key in MSGRAPH_LINK_KEYS {
             if let Some(Value::String(link)) = object.get_mut(key) {
-                *link = MsgraphUrlLog(link).to_string();
+                *link = HttpUrlLog(link).to_string();
             }
         }
 
@@ -209,7 +211,7 @@ struct Body<'a> {
 /// with unique ids.
 pub async fn msgraph_batch<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     requests: &[MsgraphBatchRequest],
 ) -> Result<MsgraphSendOutput<MsgraphBatchResponses>, MsgraphSendError> {
     debug!("prepare microsoft graph batch");
@@ -233,7 +235,7 @@ pub async fn msgraph_batch<V: Yields<HttpSend>>(
     }
 
     let url = Url::parse(MSGRAPH_API_BASE)?.join("$batch")?;
-    let request = MsgraphRequest::post_json(auth, url, &Body { requests })?;
+    let request = MsgraphRequest::post_json(http_auth, url, &Body { requests })?;
 
     let out = msgraph_send(io, request).await?;
     debug!("batch sent");

@@ -6,8 +6,9 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::send::{
@@ -21,7 +22,7 @@ use crate::v1::send::{
 /// `message_id`.
 pub async fn msgraph_attachment_delete<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     message_id: &str,
     attachment_id: &str,
@@ -36,7 +37,7 @@ pub async fn msgraph_attachment_delete<V: Yields<HttpSend>>(
         path_segment(message_id)?,
         path_segment(attachment_id)?
     ))?;
-    let request = MsgraphRequest::delete(auth, url);
+    let request = MsgraphRequest::delete(http_auth, url);
 
     let out = msgraph_send(io, request).await?;
     debug!("attachment deleted");
