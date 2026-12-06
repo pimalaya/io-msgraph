@@ -32,7 +32,6 @@ pub async fn msgraph_message_create<V: Yields<HttpSend>>(
 ) -> Result<MsgraphSendOutput<MsgraphMessage>, MsgraphSendError> {
     debug!("prepare microsoft graph message for creation");
     trace!("folder: {folder:?}");
-    trace!("message: {message:?}");
 
     let user = user_path(user_id)?;
     let path = match folder {

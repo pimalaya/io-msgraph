@@ -31,7 +31,6 @@ pub async fn msgraph_contact_update<V: Yields<HttpSend>>(
 ) -> Result<MsgraphSendOutput<MsgraphContact>, MsgraphSendError> {
     debug!("prepare microsoft graph contact update");
     trace!("id: {id:?}");
-    trace!("contact: {contact:?}");
 
     let user = user_path(user_id)?;
     let url =

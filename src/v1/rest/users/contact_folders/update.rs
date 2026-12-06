@@ -33,7 +33,6 @@ pub async fn msgraph_contact_folder_update<V: Yields<HttpSend>>(
 ) -> Result<MsgraphSendOutput<MsgraphContactFolder>, MsgraphSendError> {
     debug!("prepare microsoft graph contact folder update");
     trace!("id: {id:?}");
-    trace!("folder: {folder:?}");
 
     let user = user_path(user_id)?;
     let url = Url::parse(MSGRAPH_API_BASE)?

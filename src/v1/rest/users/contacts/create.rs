@@ -32,7 +32,6 @@ pub async fn msgraph_contact_create<V: Yields<HttpSend>>(
 ) -> Result<MsgraphSendOutput<MsgraphContact>, MsgraphSendError> {
     debug!("prepare microsoft graph contact for creation");
     trace!("folder: {folder:?}");
-    trace!("contact: {contact:?}");
 
     let user = user_path(user_id)?;
     let path = match folder {

@@ -28,7 +28,6 @@ pub async fn msgraph_mail_folder_create<V: Yields<HttpSend>>(
     folder: &MsgraphMailFolder,
 ) -> Result<MsgraphSendOutput<MsgraphMailFolder>, MsgraphSendError> {
     debug!("prepare microsoft graph mail folder for creation");
-    trace!("folder: {folder:?}");
 
     if folder.display_name.trim().is_empty() {
         let err = MsgraphSendError::InvalidRequest("Mail folder name cannot be empty".into());

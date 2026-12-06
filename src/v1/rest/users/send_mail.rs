@@ -40,7 +40,6 @@ pub async fn msgraph_mail_send<V: Yields<HttpSend>>(
     save_to_sent_items: bool,
 ) -> Result<MsgraphSendOutput<MsgraphNoResponse>, MsgraphSendError> {
     debug!("prepare microsoft graph mail send (json)");
-    trace!("message: {message:?}");
     trace!("save_to_sent_items: {save_to_sent_items:?}");
 
     let url = mail_url(user_id)?;

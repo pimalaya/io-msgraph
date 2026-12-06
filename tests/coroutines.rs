@@ -1845,6 +1845,10 @@ fn a_server_error_is_retryable_only_where_a_repeat_is_safe() {
     let err = run(list, &unavailable).0.unwrap_err();
     assert!(err.is_retryable(), "{err}");
 
+    let delete = msgraph_mail_folder_delete(IO, auth(), "me", "AAA");
+    let err = run(delete, &unavailable).0.unwrap_err();
+    assert!(!err.is_retryable(), "a delete may have landed: {err}");
+
     let throttled = json_response("HTTP/1.1 429 Too Many Requests", body);
     let send = msgraph_mail_send_mime(IO, auth(), "me", b"Subject: hi\r\n\r\nbody");
     let err = run(send, &throttled).0.unwrap_err();

@@ -12,7 +12,7 @@
 //! Microsoft Graph reference:
 //! <https://learn.microsoft.com/en-us/graph/api/overview>.
 
-use core::{fmt, time::Duration};
+use core::{error::Error, fmt, time::Duration};
 
 use alloc::{
     boxed::Box,
@@ -22,10 +22,12 @@ use alloc::{
 };
 
 use io_free::{io::Io, net::NetProfile, vocab::Yields};
-use io_http::rfc3986::redact::HttpUrlLog;
 use io_http::{
     coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send, http_send_error},
-    rfc3986::path::{HttpUrlBuildError, http_url_build},
+    rfc3986::{
+        path::{HttpUrlBuildError, http_url_build},
+        redact::HttpUrlLog,
+    },
     rfc9110::{
         request::HttpRequest,
         response::HttpResponse,
@@ -36,7 +38,6 @@ use io_http::{
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use thiserror::Error;
 use url::Url;
 
 /// Base URL of the Microsoft Graph API, version 1.0.
@@ -98,8 +99,9 @@ impl<'de> Deserialize<'de> for MsgraphNoResponse {
 ///
 /// Its message and its [`fmt::Debug`] show a redirect URL as io-http's
 /// `HttpUrlLog` does: its userinfo marked, its query values redacted, no
-/// fragment.
-#[derive(Error)]
+/// fragment. Its message says its own level only: the error it wraps is
+/// returned by [`Error::source`], so a caller prints the whole cause by
+/// walking the source chain.
 pub enum MsgraphSendError {
     /// The HTTP exchange failed: the connection could not be opened
     /// ([`HttpSendError::Connect`]), it failed once the exchange started
@@ -107,32 +109,54 @@ pub enum MsgraphSendError {
     /// the request was refused before any byte of it was sent, its URL
     /// naming a scheme other than `http` and `https` or no host
     /// ([`HttpSendError::is_refused`]).
-    #[error("Microsoft Graph HTTP request failed: {0}")]
-    Send(#[source] HttpSendError),
+    Send(HttpSendError),
     /// The JSON request body could not be serialized.
-    #[error("Microsoft Graph request serialization failed: {0}")]
-    SerializeRequest(#[source] serde_json::Error),
+    SerializeRequest(serde_json::Error),
     /// The 2xx response body could not be deserialized.
-    #[error("Microsoft Graph response parsing failed: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
     /// The request URL could not be built.
-    #[error("Microsoft Graph URL parsing failed: {0}")]
-    ParseUrl(#[source] url::ParseError),
+    ParseUrl(url::ParseError),
     /// The request arguments were rejected before sending, or the
     /// request could not be serialized (a header value holding a line
     /// break, the token included), nothing written.
-    #[error("Invalid Microsoft Graph request: {0}")]
     InvalidRequest(String),
     /// The Graph API answered a non-2xx status.
-    #[error("{0}")]
     Api(Box<MsgraphApiError>),
     /// The server answered a redirect to this URL; redirects are never
     /// followed.
-    #[error(
-        "Microsoft Graph server returned an unexpected redirect to {}",
-        HttpUrlLog(.0.as_str())
-    )]
     UnexpectedRedirect(Url),
+}
+
+impl fmt::Display for MsgraphSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(_) => write!(f, "Microsoft Graph HTTP request failed"),
+            Self::SerializeRequest(_) => write!(f, "Microsoft Graph request serialization failed"),
+            Self::ParseResponse(_) => write!(f, "Microsoft Graph response parsing failed"),
+            Self::ParseUrl(_) => write!(f, "Microsoft Graph URL parsing failed"),
+            Self::InvalidRequest(reason) => write!(f, "Invalid Microsoft Graph request: {reason}"),
+            Self::Api(err) => err.fmt(f),
+            Self::UnexpectedRedirect(url) => {
+                let url = HttpUrlLog(url.as_str());
+                write!(
+                    f,
+                    "Microsoft Graph server returned an unexpected redirect to {url}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for MsgraphSendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            Self::SerializeRequest(err) | Self::ParseResponse(err) => Some(err),
+            Self::ParseUrl(err) => Some(err),
+            Self::Api(err) => err.source(),
+            Self::InvalidRequest(_) | Self::UnexpectedRedirect(_) => None,
+        }
+    }
 }
 
 impl fmt::Debug for MsgraphSendError {
@@ -217,8 +241,10 @@ impl MsgraphSendError {
         self.api().is_some_and(MsgraphApiError::is_throttled)
     }
 
-    /// Whether the request can be sent again as it is
-    /// ([`MsgraphApiError::is_retryable`]).
+    /// Whether the request is worth sending again as it is
+    /// ([`MsgraphApiError::is_retryable`]): a throttled one whatever its
+    /// method, a transient 5xx on a safe method only, since a 5xx may come
+    /// after the request was applied.
     pub fn is_retryable(&self) -> bool {
         self.api().is_some_and(MsgraphApiError::is_retryable)
     }
@@ -304,16 +330,23 @@ impl MsgraphApiError {
         self.status == 429
     }
 
-    /// Whether the request can be sent again as it is: a throttled one,
-    /// or a transient 5xx on a method a repeat cannot double.
+    /// Whether the request is worth sending again as it is: a throttled
+    /// one whatever its method, or a transient 5xx (500, 502, 503, 504)
+    /// on a safe method (GET, HEAD, OPTIONS, TRACE).
     ///
-    /// A POST or a PATCH answered by a 5xx may have been applied, so it
-    /// is not retryable here: a mail could be sent twice.
+    /// A 5xx may come after the request was applied, so a write answered
+    /// by one is not retryable here, a PUT and a DELETE included: a mail
+    /// could be sent twice, a copy filed twice, and a delete that landed
+    /// would fail as not found. An error read with no method (an inner
+    /// answer of a batch, [`MsgraphBatchResponse::parse`]) is retryable
+    /// only when throttled: the caller, who knows the method, decides.
+    ///
+    /// [`MsgraphBatchResponse::parse`]: crate::v1::rest::batch::MsgraphBatchResponse::parse
     pub fn is_retryable(&self) -> bool {
         let transient = matches!(self.status, 500 | 502 | 503 | 504);
-        let idempotent = matches!(self.method.as_str(), "GET" | "HEAD" | "PUT" | "DELETE");
+        let safe = matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
 
-        self.is_throttled() || (transient && idempotent)
+        self.is_throttled() || (transient && safe)
     }
 }
 
@@ -333,7 +366,7 @@ impl fmt::Display for MsgraphApiError {
     }
 }
 
-impl core::error::Error for MsgraphApiError {}
+impl Error for MsgraphApiError {}
 
 /// Terminal value of every coroutine: the parsed response and its
 /// headers.
@@ -511,6 +544,7 @@ async fn msgraph_exchange<V: Yields<HttpSend>>(
     debug!("send microsoft graph request");
     trace!("method: {method}");
     trace!("url: {}", HttpUrlLog(url.as_str()));
+    trace!("body len: {}", request.body.len());
 
     let params = HttpSendParams {
         request,
@@ -651,6 +685,12 @@ mod tests {
         assert_eq!(ask.max_body_len, HTTP_DEFAULT_MAX_BODY_LEN);
         assert_eq!(ask.profile, Default::default());
         assert_eq!(ask.request.method, "GET");
+
+        let wire = run.wire();
+        assert!(wire.starts_with("GET /v1.0/me HTTP/1.1\r\n"), "{wire}");
+        assert!(wire.contains("host: graph.microsoft.com\r\n"), "{wire}");
+        assert!(wire.contains("Authorization: Bearer t\r\n"), "{wire}");
+        assert!(wire.contains("Accept: application/json\r\n"), "{wire}");
     }
 
     #[test]

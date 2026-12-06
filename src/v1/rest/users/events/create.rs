@@ -32,7 +32,6 @@ pub async fn msgraph_event_create<V: Yields<HttpSend>>(
 ) -> Result<MsgraphSendOutput<MsgraphEvent>, MsgraphSendError> {
     debug!("prepare microsoft graph event creation");
     trace!("calendar: {calendar:?}");
-    trace!("event: {event:?}");
 
     let user = user_path(user_id)?;
     let path = match calendar {

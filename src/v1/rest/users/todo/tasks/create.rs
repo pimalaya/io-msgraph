@@ -31,7 +31,6 @@ pub async fn msgraph_todo_task_create<V: Yields<HttpSend>>(
 ) -> Result<MsgraphSendOutput<MsgraphTodoTask>, MsgraphSendError> {
     debug!("prepare microsoft graph to do task creation");
     trace!("list: {list_id:?}");
-    trace!("task: {task:?}");
 
     let user = user_path(user_id)?;
     let path = format!("{user}/todo/lists/{}/tasks", path_segment(list_id)?);

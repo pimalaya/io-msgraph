@@ -30,7 +30,6 @@ pub async fn msgraph_calendar_update<V: Yields<HttpSend>>(
 ) -> Result<MsgraphSendOutput<MsgraphCalendar>, MsgraphSendError> {
     debug!("prepare microsoft graph calendar update");
     trace!("id: {id:?}");
-    trace!("calendar: {calendar:?}");
 
     let user = user_path(user_id)?;
     let url =

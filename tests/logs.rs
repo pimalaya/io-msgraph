@@ -121,3 +121,151 @@ fn no_record_holds_the_token_of_a_link_graph_answered() {
         }
     }
 }
+
+/// The private content every body below carries, never to be logged.
+const PRIVATE: &str = "PRIVATE-CONTENT-7f3a";
+
+/// No coroutine logs the body it sends: a mail, a message, an event, a
+/// contact, a to do task and list, a calendar, a mail and a contact
+/// folder, an attachment and a batch call each carry private content;
+/// nor does the `Debug` of a batch request show its body or its
+/// credential headers.
+#[test]
+fn no_request_body_is_logged() {
+    use io_msgraph::v1::{
+        field::MsgraphField,
+        rest::users::{
+            calendars::{
+                MsgraphCalendar, create::msgraph_calendar_create, update::msgraph_calendar_update,
+            },
+            contact_folders::{
+                MsgraphContactFolder, create::msgraph_contact_folder_create,
+                update::msgraph_contact_folder_update,
+            },
+            contacts::{
+                MsgraphContact, create::msgraph_contact_create, update::msgraph_contact_update,
+            },
+            events::{MsgraphEvent, create::msgraph_event_create, update::msgraph_event_update},
+            mail_folders::{
+                MsgraphMailFolder, create::msgraph_mail_folder_create,
+                update::msgraph_mail_folder_update,
+            },
+            messages::{
+                MsgraphMessage, attachments::create::msgraph_attachment_create,
+                create::msgraph_message_create, update::msgraph_message_update,
+            },
+            send_mail::msgraph_mail_send,
+            todo::{
+                lists::{
+                    MsgraphTodoList, create::msgraph_todo_list_create,
+                    update::msgraph_todo_list_update,
+                },
+                tasks::{
+                    MsgraphTodoTask, create::msgraph_todo_task_create,
+                    update::msgraph_todo_task_update,
+                },
+            },
+        },
+    };
+    use serde_json::json;
+
+    let _ = log::set_logger(&CAPTURE);
+    log::set_max_level(LevelFilter::Trace);
+
+    let auth = SecretString::from("Bearer hunter2");
+    let ok = json_response("HTTP/1.1 200 OK", "{}");
+    let private = || MsgraphField::Set(String::from(PRIVATE));
+
+    let message = MsgraphMessage {
+        subject: Some(PRIVATE.into()),
+        ..Default::default()
+    };
+    let _ = run(msgraph_mail_send(IO, &auth, "me", &message, true), &ok);
+    let _ = run(msgraph_message_create(IO, &auth, "me", None, &message), &ok);
+    let _ = run(msgraph_message_update(IO, &auth, "me", "M1", &message), &ok);
+
+    let content = PRIVATE.as_bytes();
+    let attach = msgraph_attachment_create(IO, &auth, "me", "M1", PRIVATE, content, None);
+    let _ = run(attach, &ok);
+
+    let event = MsgraphEvent {
+        subject: private(),
+        ..Default::default()
+    };
+    let _ = run(msgraph_event_create(IO, &auth, "me", None, &event), &ok);
+    let _ = run(msgraph_event_update(IO, &auth, "me", "E1", &event), &ok);
+
+    let contact = MsgraphContact {
+        display_name: private(),
+        ..Default::default()
+    };
+    let _ = run(msgraph_contact_create(IO, &auth, "me", None, &contact), &ok);
+    let _ = run(msgraph_contact_update(IO, &auth, "me", "C1", &contact), &ok);
+
+    let task = MsgraphTodoTask {
+        title: private(),
+        ..Default::default()
+    };
+    let _ = run(msgraph_todo_task_create(IO, &auth, "me", "L1", &task), &ok);
+    let update = msgraph_todo_task_update(IO, &auth, "me", "L1", "T1", &task);
+    let _ = run(update, &ok);
+
+    let list = MsgraphTodoList {
+        display_name: private(),
+        ..Default::default()
+    };
+    let _ = run(msgraph_todo_list_create(IO, &auth, "me", &list), &ok);
+    let _ = run(msgraph_todo_list_update(IO, &auth, "me", "L1", &list), &ok);
+
+    let calendar = MsgraphCalendar {
+        name: private(),
+        ..Default::default()
+    };
+    let _ = run(msgraph_calendar_create(IO, &auth, "me", &calendar), &ok);
+    let update = msgraph_calendar_update(IO, &auth, "me", "K1", &calendar);
+    let _ = run(update, &ok);
+
+    let folder = MsgraphMailFolder {
+        display_name: PRIVATE.into(),
+        ..Default::default()
+    };
+    let _ = run(msgraph_mail_folder_create(IO, &auth, "me", &folder), &ok);
+    let update = msgraph_mail_folder_update(IO, &auth, "me", "F1", &folder);
+    let _ = run(update, &ok);
+
+    let folder = MsgraphContactFolder {
+        display_name: PRIVATE.into(),
+        ..Default::default()
+    };
+    let create = msgraph_contact_folder_create(IO, &auth, "me", &folder);
+    let _ = run(create, &ok);
+    let update = msgraph_contact_folder_update(IO, &auth, "me", "F1", &folder);
+    let _ = run(update, &ok);
+
+    let call = MsgraphBatchRequest {
+        id: "1".into(),
+        method: "PATCH".into(),
+        url: "/me/messages/M1".into(),
+        headers: [
+            ("Content-Type".into(), "application/json".into()),
+            ("Authorization".into(), "Bearer b4tchs3cr3t".into()),
+        ]
+        .into(),
+        body: Some(json!({ "subject": PRIVATE })),
+        ..Default::default()
+    };
+    let shown = format!("{call:?}");
+    assert!(!shown.contains(PRIVATE), "{shown}");
+    assert!(!shown.contains("b4tchs3cr3t"), "{shown}");
+    assert!(shown.contains("application/json"), "{shown}");
+
+    let answer = json_response("HTTP/1.1 200 OK", r#"{ "responses": [] }"#);
+    let _ = run(msgraph_batch(IO, &auth, &[call]), &answer);
+
+    let records = RECORDS.lock().unwrap();
+    let leaked: Vec<&String> = records
+        .iter()
+        .filter(|line| line.contains(PRIVATE) || line.contains("b4tchs3cr3t"))
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:#?}");
+}

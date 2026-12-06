@@ -28,7 +28,6 @@ pub async fn msgraph_todo_list_create<V: Yields<HttpSend>>(
     list: &MsgraphTodoList,
 ) -> Result<MsgraphSendOutput<MsgraphTodoList>, MsgraphSendError> {
     debug!("prepare microsoft graph to do list creation");
-    trace!("list: {list:?}");
 
     let user = user_path(user_id)?;
     let url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/todo/lists"))?;

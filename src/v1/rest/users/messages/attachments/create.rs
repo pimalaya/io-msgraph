@@ -68,8 +68,7 @@ pub async fn msgraph_attachment_create<V: Yields<HttpSend>>(
 ) -> Result<MsgraphSendOutput<MsgraphAttachment>, MsgraphSendError> {
     debug!("prepare microsoft graph attachment for creation");
     trace!("message_id: {message_id:?}");
-    trace!("name: {name:?}");
-    trace!("content_type: {content_type:?}");
+    trace!("content len: {}", content.len());
 
     if content.len() > MSGRAPH_ATTACHMENT_MAX_LEN {
         let len = content.len();

@@ -28,7 +28,6 @@ pub async fn msgraph_calendar_create<V: Yields<HttpSend>>(
     calendar: &MsgraphCalendar,
 ) -> Result<MsgraphSendOutput<MsgraphCalendar>, MsgraphSendError> {
     debug!("prepare microsoft graph calendar creation");
-    trace!("calendar: {calendar:?}");
 
     let user = user_path(user_id)?;
     let url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/calendars"))?;

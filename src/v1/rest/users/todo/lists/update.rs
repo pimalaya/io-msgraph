@@ -30,7 +30,6 @@ pub async fn msgraph_todo_list_update<V: Yields<HttpSend>>(
 ) -> Result<MsgraphSendOutput<MsgraphTodoList>, MsgraphSendError> {
     debug!("prepare microsoft graph to do list update");
     trace!("id: {id:?}");
-    trace!("list: {list:?}");
 
     let user = user_path(user_id)?;
     let url =

@@ -35,6 +35,13 @@ impl<T> Run<T> {
             })
             .collect()
     }
+
+    /// The wire bytes of the one request sent, as HTTP/1.1 writes them.
+    pub fn wire(&self) -> String {
+        let requests = self.requests();
+        assert_eq!(requests.len(), 1, "expected one request");
+        wire(requests[0])
+    }
 }
 
 /// Runs `coroutine` against `replies`, each request answered with the next
@@ -119,6 +126,12 @@ pub(crate) fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Ht
             .collect(),
         body: body.to_vec(),
     }
+}
+
+/// The wire bytes of `request`, as HTTP/1.1 writes them.
+pub(crate) fn wire(request: &HttpRequest) -> String {
+    let bytes = request.to_http_11_vec().expect("serialisable request");
+    String::from_utf8(bytes).expect("UTF-8 request")
 }
 
 fn name(ask: &HttpYield) -> String {

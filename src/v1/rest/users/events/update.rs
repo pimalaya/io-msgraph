@@ -30,7 +30,6 @@ pub async fn msgraph_event_update<V: Yields<HttpSend>>(
 ) -> Result<MsgraphSendOutput<MsgraphEvent>, MsgraphSendError> {
     debug!("prepare microsoft graph event update");
     trace!("id: {id:?}");
-    trace!("event: {event:?}");
 
     let user = user_path(user_id)?;
     let url =

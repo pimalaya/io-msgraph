@@ -29,7 +29,6 @@ pub async fn msgraph_contact_folder_create<V: Yields<HttpSend>>(
     folder: &MsgraphContactFolder,
 ) -> Result<MsgraphSendOutput<MsgraphContactFolder>, MsgraphSendError> {
     debug!("prepare microsoft graph contact folder for creation");
-    trace!("folder: {folder:?}");
 
     if folder.display_name.trim().is_empty() {
         let err = MsgraphSendError::InvalidRequest("Contact folder name cannot be empty".into());

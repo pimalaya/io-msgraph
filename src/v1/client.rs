@@ -22,7 +22,7 @@
 //!
 //! let http_auth = SecretString::from("Bearer token");
 //! let mut client = MsgraphClientStd::new(http_auth, Default::default());
-//! let me = client.me().unwrap().response;
+//! let me = client.user_get().unwrap().response;
 //!
 //! println!("user principal name: {:?}", me.user_principal_name);
 //! ```
@@ -31,9 +31,9 @@
 //! [`HttpClientStd`]: io_http::client::HttpClientStd
 //! [`NetHost`]: pimalaya_stream::net::NetHost
 
-use core::future::Future;
 #[cfg(feature = "std")]
-use core::{fmt, time::Duration};
+use core::time::Duration;
+use core::{error::Error, fmt, future::Future};
 
 use alloc::{
     boxed::Box,
@@ -43,13 +43,12 @@ use alloc::{
 
 use io_free::io::Io;
 #[cfg(feature = "std")]
-use io_http::client::{HttpClient, HttpClientError, HttpClientStd};
+use io_http::client::{HTTP_READ_TIMEOUT, HttpClient, HttpClientError, HttpClientStd};
 use io_http::coroutine::{Http, HttpSendError, http_send_error};
 #[cfg(feature = "std")]
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use secrecy::SecretString;
 use serde::de::DeserializeOwned;
-use thiserror::Error;
 
 use crate::v1::{
     page::{MsgraphPage, msgraph_page_get},
@@ -198,27 +197,46 @@ use crate::v1::{
 /// The vocabulary token every client operation runs with.
 pub const IO: Io<Http> = Io::new();
 
-/// How long a read of [`MsgraphClientStd`] waits for Graph, by default:
-/// 60 s, as every std client of the family.
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub const MSGRAPH_READ_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// Errors returned by the client surfaces.
-#[derive(Debug, Error)]
+///
+/// Both variants are transparent: their message and their source are
+/// those of the error they hold.
+#[derive(Debug)]
 pub enum MsgraphClientError {
     /// A coroutine completed with an error: the exchange, Graph's answer
     /// or the request itself.
-    #[error(transparent)]
-    Send(#[from] MsgraphSendError),
+    Send(MsgraphSendError),
     /// The implementor's own transport failed.
     ///
     /// [`MsgraphClientStd`] answers its network failures to the
     /// coroutine, so they come back in [`Self::Send`]; this variant is for
     /// failures outside any coroutine, such as a JNI upcall or a
     /// runtime-specific socket error.
-    #[error(transparent)]
-    Transport(Box<dyn core::error::Error + Send + Sync>),
+    Transport(Box<dyn Error + Send + Sync>),
+}
+
+impl fmt::Display for MsgraphClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(err) => err.fmt(f),
+            Self::Transport(err) => err.fmt(f),
+        }
+    }
+}
+
+impl Error for MsgraphClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => err.source(),
+            Self::Transport(err) => err.source(),
+        }
+    }
+}
+
+impl From<MsgraphSendError> for MsgraphClientError {
+    fn from(err: MsgraphSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 impl MsgraphClientError {
@@ -311,9 +329,24 @@ macro_rules! msgraph_client_methods {
         /// (`Retry-After` on a throttled request, the `request-id` to
         /// quote).
         ///
+        /// A host may resend a safe request: io-http's layer, which
+        /// [`MsgraphClientStd`] runs, sends a GET once more on a new
+        /// connection when a reused one fails before any byte of the
+        /// response. It never sends a write again: a POST, a PATCH, a PUT
+        /// or a DELETE lost that way is written once and fails with the
+        /// network error that lost it, which
+        /// [`MsgraphClientError::http_send_error`] finds. Its first attempt
+        /// may have landed, so look before sending it again: sent again, a
+        /// landed [`mail_send`] sends the mail twice, a landed
+        /// [`message_copy`] files a second copy, and a landed
+        /// [`message_delete`] reads as a 404.
+        ///
         /// The trait is not dyn-compatible, because [`run`] is generic.
         ///
         /// [`run`]: Self::run
+        /// [`mail_send`]: Self::mail_send
+        /// [`message_copy`]: Self::message_copy
+        /// [`message_delete`]: Self::message_delete
         /// [`HttpSend`]: io_http::coroutine::HttpSend
         /// [`HttpRedirectDecide`]: io_http::coroutine::HttpRedirectDecide
         /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
@@ -392,10 +425,11 @@ macro_rules! msgraph_client_methods {
         /// a value, and requiring `Send` there would exclude a client built
         /// on a thread-affine handle.
         ///
-        /// What [`MsgraphClient`] says of the profile, of the read deadline
-        /// and of redirects holds here: a host stamps the profile
-        /// ([`HttpYield::set_profile`]), bounds each read, and hands a 3xx
-        /// response back unchanged, never following it.
+        /// What [`MsgraphClient`] says of the profile, of the read deadline,
+        /// of redirects and of resending holds here: a host stamps the
+        /// profile ([`HttpYield::set_profile`]), bounds each read, hands a
+        /// 3xx response back unchanged, never following it, and never sends
+        /// a write again.
         ///
         /// [`run`]: Self::run
         /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
@@ -487,7 +521,7 @@ msgraph_client_methods! {
     }
 
     /// Gets the profile of the mailbox owner ([`msgraph_user_get`]).
-    fn me() -> MsgraphUser {
+    fn user_get() -> MsgraphUser {
         msgraph_user_get(IO, auth, user)
     }
 
@@ -1025,8 +1059,8 @@ msgraph_client_methods! {
 /// Optional settings for [`MsgraphClientStd`].
 ///
 /// The default uses the TLS backend default, resolves the proxy from the
-/// environment, addresses `me` and waits [`MSGRAPH_READ_TIMEOUT`] for a
-/// read.
+/// environment, addresses `me` and waits io-http's [`HTTP_READ_TIMEOUT`]
+/// for a read.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 #[derive(Clone, Debug)]
@@ -1042,9 +1076,9 @@ pub struct MsgraphClientStdOptions {
     pub user_id: String,
     /// How long a read waits for Graph, `None` waiting for ever.
     ///
-    /// Defaults to [`MSGRAPH_READ_TIMEOUT`] (60 s): a server gone silent
-    /// fails the request as lost rather than blocking it. It bounds the
-    /// connect, the TLS handshake and each write too.
+    /// Defaults to io-http's [`HTTP_READ_TIMEOUT`] (60 s): a server gone
+    /// silent fails the request as lost rather than blocking it. It bounds
+    /// the connect, the TLS handshake and each write too.
     pub read_timeout: Option<Duration>,
 }
 
@@ -1055,7 +1089,7 @@ impl Default for MsgraphClientStdOptions {
             tls: Tls::default(),
             proxy: Proxy::default(),
             user_id: String::from("me"),
-            read_timeout: Some(MSGRAPH_READ_TIMEOUT),
+            read_timeout: Some(HTTP_READ_TIMEOUT),
         }
     }
 }
@@ -1258,7 +1292,7 @@ mod tests {
     fn a_refused_argument_asks_nothing() {
         let mut client = Scripted::new("..", Vec::new());
 
-        let err = client.me().unwrap_err();
+        let err = client.user_get().unwrap_err();
         assert!(matches!(
             err,
             MsgraphClientError::Send(MsgraphSendError::InvalidRequest(_))
@@ -1288,6 +1322,46 @@ mod tests {
                 .http_send_error()
                 .is_none()
         );
+    }
+
+    /// No error message repeats the message of an error of its source
+    /// chain: each level says its own part once, and a caller walking
+    /// `source()` prints the whole cause.
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        use alloc::string::ToString;
+        use core::error::Error;
+
+        let json = || serde_json::from_str::<u8>("x").unwrap_err();
+        let lost = || HttpSendError::Connect(NetError::Eof);
+        let url = || url::Url::parse("no url").unwrap_err();
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(MsgraphSendError::Send(lost())),
+            Box::new(MsgraphSendError::SerializeRequest(json())),
+            Box::new(MsgraphSendError::ParseResponse(json())),
+            Box::new(MsgraphSendError::ParseUrl(url())),
+            Box::new(MsgraphClientError::Send(MsgraphSendError::Send(lost()))),
+            Box::new(MsgraphClientError::Send(MsgraphSendError::ParseResponse(
+                json(),
+            ))),
+            Box::new(MsgraphClientError::Transport(Box::new(
+                HttpClientError::Send(lost()),
+            ))),
+        ];
+
+        for err in errors {
+            let top = err.to_string();
+            let mut cur = err.source();
+
+            while let Some(source) = cur {
+                assert!(
+                    !top.contains(&source.to_string()),
+                    "{top:?} repeats {source}"
+                );
+                cur = source.source();
+            }
+        }
     }
 
     /// An async client whose transport is never reached.
@@ -1326,7 +1400,7 @@ mod tests {
             http_auth: SecretString::from("Bearer t"),
         };
 
-        assert_send(client.me());
+        assert_send(client.user_get());
         assert_send(client.message_list(None, &Default::default()));
         assert_send(client.batch(&[]));
         assert_send(client.page_get::<Value>("https://graph.microsoft.com/", None));

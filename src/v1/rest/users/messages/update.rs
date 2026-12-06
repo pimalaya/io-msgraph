@@ -31,7 +31,6 @@ pub async fn msgraph_message_update<V: Yields<HttpSend>>(
 ) -> Result<MsgraphSendOutput<MsgraphMessage>, MsgraphSendError> {
     debug!("prepare microsoft graph message update");
     trace!("id: {id:?}");
-    trace!("message: {message:?}");
 
     let user = user_path(user_id)?;
     let url =

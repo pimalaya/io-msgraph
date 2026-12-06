@@ -14,8 +14,9 @@ use alloc::{
 
 use base64_codec::codec::Base64Codec;
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
-use io_http::rfc3986::redact::HttpUrlLog;
+use io_http::{
+    coroutine::HttpSend, rfc3986::redact::HttpUrlLog, rfc9110::headers::HTTP_SENSITIVE_HEADERS,
+};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::{
@@ -36,7 +37,8 @@ pub const MSGRAPH_BATCH_MAX_REQUESTS: usize = 20;
 /// One request of a batch.
 ///
 /// Its [`Debug`](fmt::Debug) shows the URL without its query, which may
-/// carry a paging token.
+/// carry a paging token, the values of its credential headers redacted,
+/// and its body as a byte count, never its content.
 #[derive(Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MsgraphBatchRequest {
@@ -65,17 +67,47 @@ impl fmt::Debug for MsgraphBatchRequest {
             .field("id", &self.id)
             .field("method", &self.method)
             .field("url", &HttpUrlLog(&self.url))
-            .field("headers", &self.headers)
-            .field("body", &self.body)
+            .field("headers", &MsgraphBatchHeadersLog(&self.headers))
+            .field("body", &self.body.as_ref().map(MsgraphBatchBodyLen))
             .field("depends_on", &self.depends_on)
             .finish()
+    }
+}
+
+/// Debug view of the headers of a batch call or answer, the values of
+/// io-http's [`HTTP_SENSITIVE_HEADERS`] redacted.
+struct MsgraphBatchHeadersLog<'a>(&'a BTreeMap<String, String>);
+
+impl fmt::Debug for MsgraphBatchHeadersLog<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers = self.0.iter().map(|(name, value)| {
+            let sensitive = HTTP_SENSITIVE_HEADERS
+                .iter()
+                .any(|sensitive| name.eq_ignore_ascii_case(sensitive));
+            let value = if sensitive { "[REDACTED]" } else { value };
+            (name, value)
+        });
+
+        f.debug_map().entries(headers).finish()
+    }
+}
+
+/// Debug view of the body of a batch call: its length once serialized,
+/// never its content, as io-http shows the body of a request.
+struct MsgraphBatchBodyLen<'a>(&'a Value);
+
+impl fmt::Debug for MsgraphBatchBodyLen<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = serde_json::to_vec(self.0).map_or(0, |body| body.len());
+        write!(f, "[{len} bytes]")
     }
 }
 
 /// One response of a batch.
 ///
 /// Its [`Debug`](fmt::Debug) shows the links of a page body without their
-/// query, which carries the paging or delta token Graph issued.
+/// query, which carries the paging or delta token Graph issued, and the
+/// values of its credential headers redacted.
 #[derive(Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct MsgraphBatchResponse {
     /// The id of the request this response answers.
@@ -95,7 +127,7 @@ impl fmt::Debug for MsgraphBatchResponse {
         f.debug_struct("MsgraphBatchResponse")
             .field("id", &self.id)
             .field("status", &self.status)
-            .field("headers", &self.headers)
+            .field("headers", &MsgraphBatchHeadersLog(&self.headers))
             .field("body", &self.body.as_ref().map(MsgraphBatchBodyLog))
             .finish()
     }

@@ -101,7 +101,7 @@ const SETTLE: Duration = Duration::from_secs(120);
 fn account() {
     let mut client = connect();
 
-    let me = client.me().expect("me").response;
+    let me = client.user_get().expect("user_get").response;
     let address = me
         .mail
         .clone()
@@ -2296,7 +2296,7 @@ fn recipient(address: &str) -> MsgraphRecipient {
 
 /// The address of the mailbox the run acts on.
 fn address(client: &mut MsgraphClientStd) -> String {
-    let me = client.me().expect("me").response;
+    let me = client.user_get().expect("user_get").response;
     me.mail
         .or(me.user_principal_name)
         .expect("the mailbox exposes an address")
