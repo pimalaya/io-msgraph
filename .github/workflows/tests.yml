@@ -25,7 +25,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run the live tests
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
           MSGRAPH_TENANT_ID: ${{ secrets.MICROSOFT_TENANT_ID }}
           MSGRAPH_CLIENT_ID: ${{ secrets.MICROSOFT_CLIENT_ID }}
           MSGRAPH_CLIENT_SECRET: ${{ secrets.MICROSOFT_CLIENT_SECRET }}
