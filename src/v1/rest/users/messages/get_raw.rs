@@ -2,93 +2,46 @@
 //! (`GET /me/messages/{id}/$value`).
 //!
 //! Unlike the other coroutines, the `$value` endpoint returns the raw
-//! RFC 5322 message rather than JSON, so this runs the HTTP send
-//! directly and yields the body bytes.
+//! RFC 5322 message rather than JSON, so this goes through
+//! [`msgraph_send_bytes`] and gives the body bytes, held whole and
+//! bounded by io-http's default, [`HTTP_DEFAULT_MAX_BODY_LEN`].
 //!
 //! <https://learn.microsoft.com/en-us/graph/outlook-get-mime-message>
 
 use alloc::{format, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::{HttpCoroutine, HttpCoroutineState},
-    rfc6750::bearer::HttpAuthBearer,
-    rfc9110::{
-        request::HttpRequest,
-        send::{HttpSendOutput, HttpSendYield},
-    },
-    rfc9112::send::Http11Send,
+    coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer, rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN,
 };
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    v1::send::{
-        MSGRAPH_API_BASE, MsgraphApiError, MsgraphSendError, MsgraphSendOutput, path_segment,
-        user_path,
-    },
+use crate::v1::send::{
+    MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send_bytes,
+    path_segment, user_path,
 };
 
-/// Gets the raw RFC 5322 MIME content of a Microsoft Graph message.
-pub struct MsgraphMessageGetRaw {
-    send: Http11Send,
-}
+/// Gets the raw RFC 5322 MIME content of the Microsoft Graph message
+/// `id`.
+pub async fn msgraph_message_get_raw<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+) -> Result<MsgraphSendOutput<Vec<u8>>, MsgraphSendError> {
+    debug!("prepare microsoft graph message raw retrieval");
+    trace!("id: {id:?}");
 
-impl MsgraphMessageGetRaw {
-    /// Gets the raw MIME content of the message `id`.
-    pub fn new(auth: &HttpAuthBearer, user_id: &str, id: &str) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph message raw retrieval");
-        trace!("id: {id:?}");
+    let user = user_path(user_id)?;
+    let url = Url::parse(MSGRAPH_API_BASE)?
+        .join(&format!("{user}/messages/{}/$value", path_segment(id)?))?;
 
-        let user = user_path(user_id)?;
-        let url = Url::parse(MSGRAPH_API_BASE)?
-            .join(&format!("{user}/messages/{}/$value", path_segment(id)?))?;
+    let request = MsgraphRequest::get_bytes(auth, url);
+    let out = msgraph_send_bytes(io, request, HTTP_DEFAULT_MAX_BODY_LEN).await?;
 
-        let request = HttpRequest::get(url.clone())
-            .header("Authorization", auth.to_authorization())
-            .body(Vec::new());
+    debug!("message raw retrieved");
+    trace!("len: {}", out.response.len());
 
-        Ok(Self {
-            send: Http11Send::new(request),
-        })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphMessageGetRaw {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<Vec<u8>>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        match self.send.resume(arg) {
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                MsgraphCoroutineState::Yielded(MsgraphYield::WantsRead)
-            }
-            HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                MsgraphCoroutineState::Yielded(MsgraphYield::WantsWrite(bytes))
-            }
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { .. }) => {
-                MsgraphCoroutineState::Complete(Err(MsgraphSendError::UnexpectedRedirect))
-            }
-            HttpCoroutineState::Complete(Err(err)) => {
-                MsgraphCoroutineState::Complete(Err(err.into()))
-            }
-            HttpCoroutineState::Complete(Ok(HttpSendOutput {
-                response,
-                keep_alive,
-                ..
-            })) => {
-                if response.status.is_success() {
-                    debug!("message raw retrieved");
-                    MsgraphCoroutineState::Complete(Ok(MsgraphSendOutput {
-                        response: response.body,
-                        headers: response.headers,
-                        keep_alive,
-                    }))
-                } else {
-                    let err = MsgraphApiError::of("GET", &response, keep_alive);
-                    MsgraphCoroutineState::Complete(Err(err.into()))
-                }
-            }
-        }
-    }
+    Ok(out)
 }

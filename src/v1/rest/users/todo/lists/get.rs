@@ -4,50 +4,38 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        rest::users::todo::lists::MsgraphTodoList,
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    rest::users::todo::lists::MsgraphTodoList,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
 /// Gets a Microsoft To Do task list.
-pub struct MsgraphTodoListGet {
-    send: MsgraphSend<MsgraphTodoList>,
-}
+///
+/// Gets the task list `id`.
+pub async fn msgraph_todo_list_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+) -> Result<MsgraphSendOutput<MsgraphTodoList>, MsgraphSendError> {
+    debug!("prepare microsoft graph to do list retrieval");
+    trace!("id: {id:?}");
 
-impl MsgraphTodoListGet {
-    /// Gets the task list `id`.
-    pub fn new(auth: &HttpAuthBearer, user_id: &str, id: &str) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph to do list retrieval");
-        trace!("id: {id:?}");
+    let user = user_path(user_id)?;
+    let url =
+        Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/todo/lists/{}", path_segment(id)?))?;
+    let request = MsgraphRequest::get(auth, url);
 
-        let user = user_path(user_id)?;
-        let url = Url::parse(MSGRAPH_API_BASE)?
-            .join(&format!("{user}/todo/lists/{}", path_segment(id)?))?;
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphTodoListGet {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphTodoList>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("to do list retrieved");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("to do list retrieved");
+    trace!("out: {out:?}");
+    Ok(out)
 }

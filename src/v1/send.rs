@@ -1,11 +1,18 @@
-//! HTTP/JSON transport every Microsoft Graph coroutine delegates to:
-//! builds the authorized request and parses the JSON response, or the
-//! Graph error envelope on failure.
+//! The exchange every Microsoft Graph coroutine runs: [`msgraph_send`]
+//! sends one authorized request with one io-http `HttpSend` and parses
+//! the JSON response, or Graph's error envelope on failure;
+//! [`msgraph_send_bytes`] does the same for the `$value` endpoints, whose
+//! body is the raw content.
+//!
+//! A request is a [`MsgraphRequest`]: the HTTP request, its bearer token
+//! and its JSON headers set. A redirect is never followed: a 3xx fails
+//! with [`MsgraphSendError::UnexpectedRedirect`], before the credential
+//! could reach another origin.
 //!
 //! Microsoft Graph reference:
 //! <https://learn.microsoft.com/en-us/graph/api/overview>.
 
-use core::{error::Error, fmt, marker::PhantomData, time::Duration};
+use core::{fmt, time::Duration};
 
 use alloc::{
     boxed::Box,
@@ -14,22 +21,22 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::{io::Io, net::NetProfile, vocab::Yields};
 use io_http::{
-    coroutine::{HttpCoroutine, HttpCoroutineState},
+    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
     rfc3986::path::{HttpUrlBuildError, http_url_build},
     rfc6750::bearer::HttpAuthBearer,
     rfc9110::{
         request::HttpRequest,
         response::HttpResponse,
-        send::{HttpSendOutput, HttpSendYield},
+        send::{HTTP_DEFAULT_MAX_BODY_LEN, HttpRedirect},
     },
-    rfc9112::send::{Http11Send, Http11SendError},
+    rfc9112::send::Http11SendError,
 };
 use log::{debug, trace};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use thiserror::Error;
 use url::Url;
-
-use crate::coroutine::{MsgraphCoroutine, MsgraphCoroutineState, MsgraphYield};
 
 /// Base URL of the Microsoft Graph API, version 1.0.
 pub const MSGRAPH_API_BASE: &str = "https://graph.microsoft.com/v1.0/";
@@ -70,6 +77,42 @@ pub fn path_segment(raw: &str) -> Result<String, MsgraphSendError> {
     Ok(segment.into())
 }
 
+/// The URL a log line or an error message may show: scheme, host, port
+/// and path, never its userinfo, query or fragment.
+///
+/// A link Graph issued carries its paging or delta token in its query.
+/// The text is read as written, so that a link that does not parse shows
+/// the same way: the authority ends at the first `/` past the scheme, the
+/// userinfo at the last `@` in it.
+pub(crate) struct MsgraphUrlLog<'a>(pub(crate) &'a str);
+
+impl fmt::Display for MsgraphUrlLog<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let url = self.0.split(['?', '#']).next().unwrap_or_default();
+
+        let (scheme, rest) = match url.split_once("://") {
+            Some((scheme, rest)) => (Some(scheme), rest),
+            None => (None, url),
+        };
+
+        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+
+        match scheme {
+            Some(scheme) => write!(f, "{scheme}://{host}{path}"),
+            None => write!(f, "{host}{path}"),
+        }
+    }
+}
+
+impl fmt::Debug for MsgraphUrlLog<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{self}\"")
+    }
+}
+
 /// Marker for endpoints that return an empty body (DELETE, sendMail,
 /// send draft); deserialises from anything, including nothing.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
@@ -85,58 +128,71 @@ impl<'de> Deserialize<'de> for MsgraphNoResponse {
     }
 }
 
-/// Error returned by [`MsgraphSend`] and the raw `$value` coroutines.
-#[derive(Debug)]
+/// Error returned by [`msgraph_send`], [`msgraph_send_bytes`] and every
+/// coroutine built on them.
+///
+/// Neither its message nor its [`fmt::Debug`] shows the userinfo, the
+/// query or the fragment of a redirect URL.
+#[derive(Error)]
 pub enum MsgraphSendError {
-    /// The underlying HTTP/1.1 exchange failed.
-    Send(Http11SendError),
+    /// The HTTP exchange failed: the connection could not be opened
+    /// ([`HttpSendError::Connect`]), it failed once the exchange started
+    /// ([`HttpSendError::Net`]), or the response could not be read; or
+    /// the request was refused before any byte of it was sent, its URL
+    /// naming a scheme other than `http` and `https` or no host
+    /// ([`HttpSendError::is_refused`]).
+    #[error("Microsoft Graph HTTP request failed: {0}")]
+    Send(#[source] HttpSendError),
     /// The JSON request body could not be serialized.
-    SerializeRequest(serde_json::Error),
+    #[error("Microsoft Graph request serialization failed: {0}")]
+    SerializeRequest(#[source] serde_json::Error),
     /// The 2xx response body could not be deserialized.
-    ParseResponse(serde_json::Error),
+    #[error("Microsoft Graph response parsing failed: {0}")]
+    ParseResponse(#[source] serde_json::Error),
     /// The request URL could not be built.
-    ParseUrl(url::ParseError),
-    /// The request arguments were rejected before sending.
+    #[error("Microsoft Graph URL parsing failed: {0}")]
+    ParseUrl(#[source] url::ParseError),
+    /// The request arguments were rejected before sending, or the
+    /// request could not be serialized (a header value holding a line
+    /// break, the token included), nothing written.
+    #[error("Invalid Microsoft Graph request: {0}")]
     InvalidRequest(String),
     /// The Graph API answered a non-2xx status.
+    #[error("{0}")]
     Api(Box<MsgraphApiError>),
-    /// The server answered a 3xx; redirects are never followed.
-    UnexpectedRedirect,
+    /// The server answered a redirect to this URL; redirects are never
+    /// followed.
+    #[error(
+        "Microsoft Graph server returned an unexpected redirect to {}",
+        MsgraphUrlLog(.0.as_str())
+    )]
+    UnexpectedRedirect(Url),
 }
 
-impl fmt::Display for MsgraphSendError {
+impl fmt::Debug for MsgraphSendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Send(err) => write!(f, "Microsoft Graph HTTP request failed: {err}"),
-            Self::SerializeRequest(err) => {
-                write!(f, "Microsoft Graph request serialization failed: {err}")
-            }
-            Self::ParseResponse(err) => write!(f, "Microsoft Graph response parsing failed: {err}"),
-            Self::ParseUrl(err) => write!(f, "Microsoft Graph URL parsing failed: {err}"),
-            Self::InvalidRequest(reason) => write!(f, "Invalid Microsoft Graph request: {reason}"),
-            Self::Api(err) => err.fmt(f),
-            Self::UnexpectedRedirect => {
-                write!(f, "Microsoft Graph server returned an unexpected redirect")
+            Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
+            Self::SerializeRequest(err) => f.debug_tuple("SerializeRequest").field(err).finish(),
+            Self::ParseResponse(err) => f.debug_tuple("ParseResponse").field(err).finish(),
+            Self::ParseUrl(err) => f.debug_tuple("ParseUrl").field(err).finish(),
+            Self::InvalidRequest(reason) => f.debug_tuple("InvalidRequest").field(reason).finish(),
+            Self::Api(err) => f.debug_tuple("Api").field(err).finish(),
+            Self::UnexpectedRedirect(url) => {
+                let url = MsgraphUrlLog(url.as_str());
+                let url = format_args!("{url}");
+                f.debug_tuple("UnexpectedRedirect").field(&url).finish()
             }
         }
     }
 }
 
-impl Error for MsgraphSendError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            Self::SerializeRequest(err) | Self::ParseResponse(err) => Some(err),
-            Self::ParseUrl(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<Http11SendError> for MsgraphSendError {
-    fn from(err: Http11SendError) -> Self {
+impl From<HttpSendError> for MsgraphSendError {
+    fn from(err: HttpSendError) -> Self {
         match err {
-            Http11SendError::InvalidRequest(err) => Self::InvalidRequest(err.to_string()),
+            HttpSendError::Send(Http11SendError::InvalidRequest(err)) => {
+                Self::InvalidRequest(err.to_string())
+            }
             err => Self::Send(err),
         }
     }
@@ -160,6 +216,21 @@ impl MsgraphSendError {
     pub fn api(&self) -> Option<&MsgraphApiError> {
         match self {
             Self::Api(err) => Some(err.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// The HTTP exchange failure: the connection could not be opened
+    /// ([`HttpSendError::Connect`]), failed once the exchange started
+    /// ([`HttpSendError::Net`]), or the response could not be read
+    /// ([`HttpSendError::Send`]).
+    ///
+    /// `None` for every other variant, and for a request refused before
+    /// any byte of it was sent ([`HttpSendError::is_refused`]), which
+    /// fails the same way when sent again.
+    pub fn http_send_error(&self) -> Option<&HttpSendError> {
+        match self {
+            Self::Send(err) if !err.is_refused() => Some(err),
             _ => None,
         }
     }
@@ -210,16 +281,14 @@ pub struct MsgraphApiError {
     /// The id Graph gave the request, from the `request-id` header, else
     /// from the envelope.
     pub request_id: Option<String>,
-    /// Whether the server allows reusing the TCP/TLS connection.
-    pub keep_alive: bool,
 }
 
 impl MsgraphApiError {
     /// Reads a non-2xx answer: the error envelope of its body, falling
     /// back as [`parse_api_error`] does, and its headers.
     ///
-    /// Neither tells the method of the request nor the connection reuse:
-    /// the exchange fills those in.
+    /// It does not tell the method of the request: the exchange fills it
+    /// in.
     pub fn parse<'a>(
         status: u16,
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -254,13 +323,12 @@ impl MsgraphApiError {
     }
 
     /// The API error of the non-2xx `response` to a `method` request.
-    pub(crate) fn of(method: &str, response: &HttpResponse, keep_alive: bool) -> Self {
+    pub(crate) fn of(method: &str, response: &HttpResponse) -> Self {
         let headers = response.headers.iter();
         let headers = headers.map(|(name, value)| (name.as_str(), value.as_str()));
 
         let mut err = Self::parse(*response.status, headers, &response.body);
         err.method = method.into();
-        err.keep_alive = keep_alive;
 
         err
     }
@@ -301,77 +369,74 @@ impl fmt::Display for MsgraphApiError {
     }
 }
 
-impl Error for MsgraphApiError {}
+impl core::error::Error for MsgraphApiError {}
 
-/// Terminal value of every coroutine: the parsed response, its headers
-/// and the connection reuse hint.
+/// Terminal value of every coroutine: the parsed response and its
+/// headers.
 #[derive(Clone, Debug)]
 pub struct MsgraphSendOutput<T> {
     /// The parsed response body.
     pub response: T,
     /// The response headers, in order, names lowercased.
     pub headers: Vec<(String, String)>,
-    /// Whether the server allows reusing the TCP/TLS connection.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine sending one authorized Microsoft Graph request
-/// and parsing its JSON response into `T`.
-pub struct MsgraphSend<T> {
-    state: State,
-    method: String,
-    _phantom: PhantomData<T>,
+/// One authorized Microsoft Graph request, ready for [`msgraph_send`] or
+/// [`msgraph_send_bytes`].
+#[derive(Clone, Debug)]
+pub struct MsgraphRequest {
+    /// The HTTP request, its `Authorization` header set.
+    pub request: HttpRequest,
 }
 
-impl<T: DeserializeOwned> MsgraphSend<T> {
-    /// Builds a GET send for the given URL.
+impl MsgraphRequest {
+    /// Builds a GET request for the given URL.
     pub fn get(auth: &HttpAuthBearer, url: Url) -> Self {
         Self::with_method(auth, "GET", url, None, Vec::new())
     }
 
-    /// Builds a DELETE send for the given URL.
+    /// Builds a DELETE request for the given URL.
     pub fn delete(auth: &HttpAuthBearer, url: Url) -> Self {
         Self::with_method(auth, "DELETE", url, None, Vec::new())
     }
 
-    /// Builds a POST send with a JSON body.
+    /// Builds a POST request with a JSON body.
     pub fn post_json<B: Serialize>(
         auth: &HttpAuthBearer,
         url: Url,
         body: &B,
     ) -> Result<Self, MsgraphSendError> {
         let body = serde_json::to_vec(body).map_err(MsgraphSendError::SerializeRequest)?;
-        Ok(Self::with_method(
-            auth,
-            "POST",
-            url,
-            Some("application/json"),
-            body,
-        ))
+        let json = Some("application/json");
+        Ok(Self::with_method(auth, "POST", url, json, body))
     }
 
-    /// Builds a PATCH send with a JSON body.
+    /// Builds a PATCH request with a JSON body.
     pub fn patch_json<B: Serialize>(
         auth: &HttpAuthBearer,
         url: Url,
         body: &B,
     ) -> Result<Self, MsgraphSendError> {
         let body = serde_json::to_vec(body).map_err(MsgraphSendError::SerializeRequest)?;
-        Ok(Self::with_method(
-            auth,
-            "PATCH",
-            url,
-            Some("application/json"),
-            body,
-        ))
+        let json = Some("application/json");
+        Ok(Self::with_method(auth, "PATCH", url, json, body))
     }
 
-    /// Builds a POST send with a text/plain body.
+    /// Builds a POST request with a text/plain body.
     pub fn post_text(auth: &HttpAuthBearer, url: Url, body: Vec<u8>) -> Self {
         Self::with_method(auth, "POST", url, Some("text/plain"), body)
     }
 
-    /// Builds a send with an arbitrary method, content type and body.
+    /// Builds a GET request for a `$value` endpoint, whose answer is the
+    /// raw content rather than JSON: it asks no JSON, and goes through
+    /// [`msgraph_send_bytes`].
+    pub fn get_bytes(auth: &HttpAuthBearer, url: Url) -> Self {
+        let request = HttpRequest::get(url).header("Authorization", auth.to_authorization());
+        Self { request }
+    }
+
+    /// Builds a request with an arbitrary method, content type and body,
+    /// asking a JSON answer.
     pub fn with_method(
         auth: &HttpAuthBearer,
         method: &str,
@@ -379,7 +444,7 @@ impl<T: DeserializeOwned> MsgraphSend<T> {
         content_type: Option<&str>,
         body: Vec<u8>,
     ) -> Self {
-        let mut request = HttpRequest::get(url.clone())
+        let mut request = HttpRequest::get(url)
             .header("Accept", "application/json")
             .header("Authorization", auth.to_authorization())
             .body(body);
@@ -390,26 +455,12 @@ impl<T: DeserializeOwned> MsgraphSend<T> {
 
         request.method = method.into();
 
-        debug!("prepare request to send");
-        trace!("method: {method}");
-        trace!("url: {url}");
-
-        Self {
-            state: State::Prepare(request),
-            method: method.into(),
-            _phantom: PhantomData,
-        }
+        Self { request }
     }
 
     /// Adds a header to the request.
-    ///
-    /// Only effective before the first
-    /// [`resume`](MsgraphCoroutine::resume), which serializes the
-    /// request: a header added later is ignored.
     pub fn header(mut self, name: impl ToString, value: impl ToString) -> Self {
-        if let State::Prepare(request) = &mut self.state {
-            request.headers.push((name.to_string(), value.to_string()));
-        }
+        self.request = self.request.header(name, value);
         self
     }
 
@@ -422,70 +473,101 @@ impl<T: DeserializeOwned> MsgraphSend<T> {
     pub fn max_page_size(self, size: u32) -> Self {
         self.header("Prefer", format!("odata.maxpagesize={size}"))
     }
-}
 
-impl<T: DeserializeOwned> MsgraphCoroutine for MsgraphSend<T> {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<T>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        if let State::Prepare(request) = &mut self.state {
-            let url = request.url.clone();
-            let request = core::mem::replace(request, HttpRequest::get(url));
-            self.state = State::Send(Http11Send::new(request));
-        }
-
-        match &mut self.state {
-            State::Prepare(_) => unreachable!("the request is sent on the first resume"),
-            State::Send(send) => match send.resume(arg) {
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                    MsgraphCoroutineState::Yielded(MsgraphYield::WantsRead)
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                    MsgraphCoroutineState::Yielded(MsgraphYield::WantsWrite(bytes))
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { .. }) => {
-                    MsgraphCoroutineState::Complete(Err(MsgraphSendError::UnexpectedRedirect))
-                }
-                HttpCoroutineState::Complete(Err(err)) => {
-                    MsgraphCoroutineState::Complete(Err(err.into()))
-                }
-                HttpCoroutineState::Complete(Ok(HttpSendOutput {
-                    response,
-                    keep_alive,
-                    ..
-                })) => {
-                    if response.status.is_success() {
-                        let body = if response.body.is_empty() {
-                            b"null".as_slice()
-                        } else {
-                            response.body.as_slice()
-                        };
-
-                        match serde_json::from_slice::<T>(body) {
-                            Ok(parsed) => MsgraphCoroutineState::Complete(Ok(MsgraphSendOutput {
-                                response: parsed,
-                                headers: response.headers,
-                                keep_alive,
-                            })),
-                            Err(err) => MsgraphCoroutineState::Complete(Err(
-                                MsgraphSendError::ParseResponse(err),
-                            )),
-                        }
-                    } else {
-                        let err = MsgraphApiError::of(&self.method, &response, keep_alive);
-                        MsgraphCoroutineState::Complete(Err(err.into()))
-                    }
-                }
-            },
+    /// Asks [`Self::max_page_size`] when `size` is given.
+    pub(crate) fn max_page_size_opt(self, size: Option<u32>) -> Self {
+        match size {
+            Some(size) => self.max_page_size(size),
+            None => self,
         }
     }
 }
 
-enum State {
-    /// The request, open to more headers until the first resume.
-    Prepare(HttpRequest),
-    Send(Http11Send),
+/// Sends `request` with one `HttpSend` and parses its JSON response into
+/// `T`, an empty body reading as `null`.
+///
+/// A 3xx fails with [`MsgraphSendError::UnexpectedRedirect`], any other
+/// non-2xx with [`MsgraphSendError::Api`]. The response body is bounded
+/// by io-http's default, [`HTTP_DEFAULT_MAX_BODY_LEN`].
+pub async fn msgraph_send<V, T>(
+    io: Io<V>,
+    request: MsgraphRequest,
+) -> Result<MsgraphSendOutput<T>, MsgraphSendError>
+where
+    V: Yields<HttpSend>,
+    T: DeserializeOwned,
+{
+    let response = msgraph_exchange(io, request, HTTP_DEFAULT_MAX_BODY_LEN).await?;
+
+    let body = if response.body.is_empty() {
+        b"null".as_slice()
+    } else {
+        response.body.as_slice()
+    };
+
+    let response = MsgraphSendOutput {
+        response: serde_json::from_slice(body).map_err(MsgraphSendError::ParseResponse)?,
+        headers: response.headers,
+    };
+
+    Ok(response)
+}
+
+/// Sends `request` with one `HttpSend` and gives its body as it came,
+/// bounded by `max_body_len`: the raw content of a `$value` endpoint.
+///
+/// A 3xx fails with [`MsgraphSendError::UnexpectedRedirect`], any other
+/// non-2xx with [`MsgraphSendError::Api`], a body over `max_body_len`
+/// with `Send(Send(BodyTooLarge))`.
+pub async fn msgraph_send_bytes<V: Yields<HttpSend>>(
+    io: Io<V>,
+    request: MsgraphRequest,
+    max_body_len: usize,
+) -> Result<MsgraphSendOutput<Vec<u8>>, MsgraphSendError> {
+    let response = msgraph_exchange(io, request, max_body_len).await?;
+
+    let response = MsgraphSendOutput {
+        response: response.body,
+        headers: response.headers,
+    };
+
+    Ok(response)
+}
+
+/// Sends `request` and gives its 2xx response.
+async fn msgraph_exchange<V: Yields<HttpSend>>(
+    io: Io<V>,
+    request: MsgraphRequest,
+    max_body_len: usize,
+) -> Result<HttpResponse, MsgraphSendError> {
+    let MsgraphRequest { request } = request;
+    let url = request.url.clone();
+    let method = request.method.clone();
+
+    debug!("send microsoft graph request");
+    trace!("method: {method}");
+    trace!("url: {}", MsgraphUrlLog(url.as_str()));
+
+    let params = HttpSendParams {
+        request,
+        profile: NetProfile::default(),
+        max_body_len,
+    };
+
+    let response = http_send(io, params).await?;
+
+    if let Some(redirect) = HttpRedirect::from_response(&url, &response) {
+        return Err(MsgraphSendError::UnexpectedRedirect(redirect.url));
+    }
+
+    if !response.status.is_success() {
+        return Err(MsgraphApiError::of(&method, &response).into());
+    }
+
+    debug!("microsoft graph request answered");
+    trace!("status: {}", *response.status);
+
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -543,7 +625,32 @@ pub fn parse_api_error(http_status: u16, body: &[u8]) -> (u16, String, String) {
 
 #[cfg(test)]
 mod tests {
-    use crate::v1::send::{MsgraphSendError, path_segment, user_path};
+    use alloc::{format, string::ToString, vec};
+
+    use io_free::{io::Io, net::NetError};
+    use io_http::{
+        coroutine::{Http, HttpSendError},
+        rfc6750::bearer::HttpAuthBearer,
+        rfc9110::{request::HttpRequestError, send::HTTP_DEFAULT_MAX_BODY_LEN},
+        rfc9112::send::Http11SendError,
+    };
+    use serde_json::Value;
+    use url::Url;
+
+    use crate::{
+        script::*,
+        v1::send::{
+            MsgraphRequest, MsgraphSendError, MsgraphUrlLog, msgraph_send, msgraph_send_bytes,
+            path_segment, user_path,
+        },
+    };
+
+    const IO: Io<Http> = Io::new();
+
+    fn request() -> MsgraphRequest {
+        let url = Url::parse("https://graph.microsoft.com/v1.0/me").unwrap();
+        MsgraphRequest::get(&HttpAuthBearer::new("t"), url)
+    }
 
     #[test]
     fn a_path_segment_keeps_a_graph_id_and_encodes_separators() {
@@ -567,5 +674,85 @@ mod tests {
             let err = user_path(raw).unwrap_err();
             assert!(matches!(err, MsgraphSendError::InvalidRequest(_)));
         }
+    }
+
+    #[test]
+    fn a_request_asks_one_send_with_the_default_bounds() {
+        let run = script(msgraph_send::<_, Value>(IO, request()), vec![ok(b"{}")]);
+        run.output.as_ref().unwrap();
+
+        let [ask] = run.sends().try_into().unwrap();
+        assert_eq!(ask.max_body_len, HTTP_DEFAULT_MAX_BODY_LEN);
+        assert_eq!(ask.profile, Default::default());
+        assert_eq!(ask.request.method, "GET");
+    }
+
+    #[test]
+    fn a_redirect_fails_with_its_url_kept_out_of_the_message() {
+        let location = "https://alice:hunter2@other.example.com/v1.0/me?token=s3cr3t";
+        let reply = send_with(302, &[("Location", location)], b"");
+        let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
+
+        let err = run.output.unwrap_err();
+
+        for shown in [err.to_string(), format!("{err:?}")] {
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(!shown.contains("s3cr3t"), "{shown}");
+            assert!(shown.contains("https://other.example.com/v1.0/me"));
+        }
+
+        assert!(matches!(
+            err,
+            MsgraphSendError::UnexpectedRedirect(url) if url.as_str() == location
+        ));
+    }
+
+    #[test]
+    fn a_redirect_without_a_location_reads_as_an_api_error() {
+        let reply = send_with(302, &[], b"");
+        let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
+        assert_eq!(run.output.unwrap_err().status(), Some(302));
+    }
+
+    #[test]
+    fn a_host_failure_is_a_send_error() {
+        let reply = fail(HttpSendError::Net(NetError::Interrupted));
+        let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
+
+        let err = run.output.unwrap_err();
+        assert!(matches!(
+            err.http_send_error(),
+            Some(HttpSendError::Net(NetError::Interrupted))
+        ));
+    }
+
+    #[test]
+    fn a_request_the_host_cannot_serialise_is_invalid() {
+        let err = HttpRequestError::InvalidHeaderValue("Authorization".into());
+        let reply = fail(HttpSendError::Send(Http11SendError::InvalidRequest(err)));
+        let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
+        assert!(matches!(
+            run.output.unwrap_err(),
+            MsgraphSendError::InvalidRequest(_)
+        ));
+    }
+
+    #[test]
+    fn a_raw_body_is_bounded_by_its_caller() {
+        let request = MsgraphRequest::get_bytes(&HttpAuthBearer::new("t"), request().request.url);
+        let run = script(msgraph_send_bytes(IO, request, 7), vec![ok(b"raw")]);
+        assert_eq!(run.output.as_ref().unwrap().response, b"raw");
+
+        let [ask] = run.sends().try_into().unwrap();
+        assert_eq!(ask.max_body_len, 7);
+        let accept = ask.request.headers.iter().any(|(name, _)| name == "Accept");
+        assert!(!accept);
+    }
+
+    #[test]
+    fn a_logged_url_keeps_no_userinfo_nor_query() {
+        let url = "https://u:p@graph.microsoft.com/v1.0/me/messages/delta?$deltatoken=s3cr3t#f";
+        let shown = MsgraphUrlLog(url).to_string();
+        assert_eq!(shown, "https://graph.microsoft.com/v1.0/me/messages/delta");
     }
 }

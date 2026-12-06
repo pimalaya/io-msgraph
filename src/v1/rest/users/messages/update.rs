@@ -5,56 +5,40 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        rest::users::messages::MsgraphMessage,
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    rest::users::messages::MsgraphMessage,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
 /// Updates a Microsoft Graph message.
-pub struct MsgraphMessageUpdate {
-    send: MsgraphSend<MsgraphMessage>,
-}
+///
+/// Patches the message `id` with the set fields of `message`.
+pub async fn msgraph_message_update<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+    message: &MsgraphMessage,
+) -> Result<MsgraphSendOutput<MsgraphMessage>, MsgraphSendError> {
+    debug!("prepare microsoft graph message update");
+    trace!("id: {id:?}");
+    trace!("message: {message:?}");
 
-impl MsgraphMessageUpdate {
-    /// Patches the message `id` with the set fields of `message`.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        id: &str,
-        message: &MsgraphMessage,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph message update");
-        trace!("id: {id:?}");
-        trace!("message: {message:?}");
+    let user = user_path(user_id)?;
+    let url =
+        Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/messages/{}", path_segment(id)?))?;
+    let request = MsgraphRequest::patch_json(auth, url, message)?;
 
-        let user = user_path(user_id)?;
-        let url = Url::parse(MSGRAPH_API_BASE)?
-            .join(&format!("{user}/messages/{}", path_segment(id)?))?;
-        let send = MsgraphSend::patch_json(auth, url, message)?;
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphMessageUpdate {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphMessage>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("message updated");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("message updated");
+    trace!("out: {out:?}");
+    Ok(out)
 }

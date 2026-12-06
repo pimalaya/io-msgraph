@@ -1,33 +1,87 @@
-//! Shared test helpers: a scripted coroutine loop feeding a canned
-//! response, and HTTP response builders.
+//! Shared test helpers: a coroutine run inside io-http's layer over a
+//! network host feeding a canned response, a run checking that nothing
+//! is asked, and HTTP response builders.
 
 #![allow(dead_code)]
 
-use io_msgraph::coroutine::*;
+use std::{future::Future, pin::pin};
 
-pub fn run<C: MsgraphCoroutine<Yield = MsgraphYield>>(
-    coroutine: &mut C,
-    response: &[u8],
-) -> (C::Return, Vec<u8>) {
-    let mut written = Vec::new();
+use io_free::{
+    buffer::{HostBuffers, ReadBuffer, ReadBuffers},
+    io::Io,
+    net::{Handle, Net, NetOutput, NetYield},
+    pump::{Pump, PumpState},
+};
+use io_http::{
+    coroutine::Http,
+    layer::{HttpLayer, http_layer},
+};
+
+/// The vocabulary token the coroutines under test run with.
+pub const IO: Io<Http> = Io::new();
+
+/// Runs `coroutine` inside io-http's layer, over a network host handing
+/// `response` to the first read and the end of the stream to the next
+/// ones; gives the output and the bytes written.
+pub fn run<F: Future>(coroutine: F, response: &[u8]) -> (F::Output, Vec<u8>) {
+    let inner = pin!(coroutine);
+    let mut layer = HttpLayer::default();
+    layer.probe = false;
+    let outer = pin!(http_layer(Io::<Net>::new(), inner, &mut layer));
+    let mut buffers = ReadBuffers::new(64, 64 * 1024 * 1024);
+    let mut pump = Pump::<Net, _, _>::new(outer, &mut buffers);
     let mut fed = false;
-    let mut arg: Option<&[u8]> = None;
+    let mut written = Vec::new();
 
-    loop {
-        match coroutine.resume(arg.take()) {
-            MsgraphCoroutineState::Complete(ret) => return (ret, written),
-            MsgraphCoroutineState::Yielded(MsgraphYield::WantsWrite(bytes)) => {
+    let output = loop {
+        let (request, mut answer) = match pump.resume() {
+            PumpState::Yielded { request, answer } => (request, answer),
+            PumpState::Complete(output) => break output,
+        };
+
+        match request {
+            NetYield::Connect(_) => answer.reply(NetOutput::Connect(Ok(Handle(0)))),
+            NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
+            NetYield::Write((_, bytes)) => {
                 written.extend_from_slice(&bytes);
+                answer.reply(NetOutput::Write(Ok(())));
             }
-            MsgraphCoroutineState::Yielded(MsgraphYield::WantsRead) => {
-                if fed {
-                    arg = Some(&[]);
-                } else {
-                    fed = true;
-                    arg = Some(response);
+            NetYield::Close(handle) => {
+                answer.buffers().remove(handle);
+                answer.reply(NetOutput::Close(Ok(())));
+            }
+            NetYield::Read((handle, _)) => {
+                let mut rest: &[u8] = if fed { &[] } else { response };
+                fed = true;
+
+                loop {
+                    let spare = answer.spare(handle).expect("read buffer full");
+                    let n = spare.len().min(rest.len());
+                    spare[..n].copy_from_slice(&rest[..n]);
+                    rest = &rest[n..];
+
+                    if rest.is_empty() {
+                        answer.filled(handle, n);
+                        break;
+                    }
+
+                    answer.buffers().filled(handle, n);
                 }
             }
         }
+    };
+
+    (output, written)
+}
+
+/// Runs `coroutine`, which must complete without asking anything.
+pub fn refused<F: Future>(coroutine: F) -> F::Output {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+
+    match pump.resume() {
+        PumpState::Complete(output) => output,
+        PumpState::Yielded { .. } => panic!("expected no request"),
     }
 }
 

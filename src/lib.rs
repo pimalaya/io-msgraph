@@ -4,10 +4,12 @@
 
 //! # io-msgraph
 //!
-//! I/O-free coroutines for the [Microsoft Graph API], built on
-//! [io-http] (HTTP/1.1) and pumped by any stream the caller owns.
+//! I/O-free coroutines for the [Microsoft Graph API], on [io-free] and
+//! [io-http]: every operation is a plain `async fn` asking io-http's
+//! `HttpSend` of its host, whatever the runtime.
 //!
 //! [Microsoft Graph API]: https://learn.microsoft.com/en-us/graph/api/overview
+//! [io-free]: https://docs.rs/io-free
 //! [io-http]: https://docs.rs/io-http
 //!
 //! io-msgraph is the Microsoft Graph sibling of [io-gmail]: same shape
@@ -26,58 +28,64 @@
 //! resource types, the field selectors, the OData query serializer and
 //! the `ical` and `vcard` projections under their own feature. The
 //! `client` feature, on by default, adds the I/O-free coroutines, the
-//! whole Microsoft Graph REST logic ([`coroutine`], [`v1::send`],
-//! [`v1::page`] and every operation module under [`v1::rest`]), with
-//! io-http, base64-codec, log and url. The `std` feature adds
-//! [`v1::client::MsgraphClientStd`], a std blocking client over any
-//! stream, whose `connect` constructor opens the TCP/TLS connection
-//! itself behind a TLS feature (`rustls-ring` by default, `rustls-aws`,
-//! `native-tls`).
+//! whole Microsoft Graph REST logic ([`v1::send`], [`v1::page`] and every
+//! operation module under [`v1::rest`]), with io-free, io-http,
+//! base64-codec, log and url. The `std` feature, on by default, adds
+//! [`v1::client`]: the `MsgraphClient` and `MsgraphClientAsync` traits,
+//! every operation a default method over one `run`, and
+//! `MsgraphClientStd`, a blocking client over io-http's, keeping one
+//! connection per origin. The crate picks no TLS provider: the
+//! application enables one on pimalaya-stream.
 //!
 //! ## Everything lives under v1
 //!
 //! The Microsoft Graph API is versioned (`/v1.0/`), so the crate is
-//! too: the version-agnostic [`coroutine`] contract stays at the crate
-//! root, everything else lives under [`v1`]. The day a breaking Graph
-//! version ships, a sibling module slots in without breaking `v1`
-//! consumers.
+//! too: everything lives under [`v1`]. The day a breaking Graph version
+//! ships, a sibling module slots in without breaking `v1` consumers.
 //!
-//! ## The coroutine contract
+//! ## The coroutines
 //!
-//! Every exchange implements [`coroutine::MsgraphCoroutine`]: `resume`
-//! takes the bytes read since the last yield and either requests I/O
-//! ([`coroutine::MsgraphYield`] `WantsRead` / `WantsWrite`) or
-//! completes. The [`msgraph_try!`] macro is the coroutine equivalent
-//! of `?`.
+//! Every operation is an `async fn` taking an `Io<V>` token whose
+//! vocabulary answers io-http's `HttpSend`, then the credential and the
+//! arguments of the operation. Who answers it is the application's
+//! choice: io-http's layer over io-free's network requests, one
+//! connection per origin, or an HTTP stack of its own. Each request
+//! carries the default `NetProfile`: a host serving several backends sets
+//! the profile of the one whose coroutine it runs.
 //!
-//! A Graph call is a single HTTP request/response, so every REST
-//! coroutine is a thin wrapper around one shared primitive,
-//! [`v1::send::MsgraphSend`]: it builds the authorized request (bearer
-//! token, JSON in and out) and parses either the 2xx body or Graph's
+//! A Graph call is a single HTTP request/response, so every operation is
+//! a thin wrapper around one shared exchange, [`v1::send::msgraph_send`]:
+//! it sends a [`v1::send::MsgraphRequest`] (the bearer token, JSON in
+//! and out) with one `HttpSend` and parses either the 2xx body or Graph's
 //! error envelope into [`v1::send::MsgraphSendError`], whose
 //! [`v1::send::MsgraphApiError`] keeps what the answer asks of the
 //! caller: the delay of a throttled request, the claims challenge of a
-//! 401, the request id and whether the connection survived. Redirects
-//! are never followed. The terminal [`v1::send::MsgraphSendOutput`]
-//! carries the parsed response, its headers and a keep-alive flag so
-//! pumps can reuse the connection across the many small requests a Graph
-//! session makes.
-//! Empty 2xx bodies (DELETE, sendMail, send draft) deserialize into the
-//! [`v1::send::MsgraphNoResponse`] unit marker. The two `$value`
-//! endpoints (raw message MIME and raw attachment content) return bytes
-//! rather than JSON: they run the HTTP send directly and yield the
-//! response body.
+//! 401 and the request id. A redirect is never followed: it fails with
+//! its URL, before the credential could reach another origin. The
+//! terminal [`v1::send::MsgraphSendOutput`] carries the parsed response
+//! and its headers. Empty 2xx bodies (DELETE, sendMail, send draft)
+//! deserialize into the [`v1::send::MsgraphNoResponse`] unit marker. The
+//! two `$value` endpoints (raw message MIME and raw attachment content)
+//! return bytes rather than JSON: they go through
+//! [`v1::send::msgraph_send_bytes`], the body held whole.
+//!
+//! An operation refusing its arguments (an id no path segment can carry,
+//! a link off the Graph origin, an empty batch) completes with
+//! [`v1::send::MsgraphSendError::InvalidRequest`] before asking
+//! anything. A coroutine asks nothing but HTTP: the wait a throttled
+//! answer asks for (`Retry-After`) is the caller's.
 //!
 //! ## Naming
 //!
 //! Public items follow `<Domain><Target><Verb><Ext>`: the domain is
 //! `Msgraph`, the target-verb pair mirrors the REST operation
-//! (`MsgraphMailFolderCreate` for creating a mail folder,
-//! `MsgraphContactsList` for listing contacts) and the extension
-//! distinguishes companions (`Params`, `Response`, `Error`, `Yield`).
-//! Pure data resources omit the verb (`MsgraphMessage`,
-//! `MsgraphContact`); the target is omitted when the verb applies to
-//! the whole exchange ([`v1::send::MsgraphSend`]).
+//! (`msgraph_mail_folder_create` for creating a mail folder,
+//! `msgraph_contacts_list` for listing contacts) and the extension
+//! distinguishes companions (`Params`, `Response`, `Error`). Pure data
+//! resources omit the verb (`MsgraphMessage`, `MsgraphContact`); the
+//! target is omitted when the verb applies to the whole exchange
+//! ([`v1::send::msgraph_send`]). An operation continuing from a link
+//! Graph issued ends in `_from_link`.
 //!
 //! ## Module layout
 //!
@@ -107,8 +115,8 @@
 //! `$filter` among others), flattened into query pairs by
 //! [`v1::query::to_query_pairs`], a tiny no_std serde serializer. Every
 //! listing and delta round answers a [`v1::page::MsgraphPage`], and
-//! [`v1::page::MsgraphPageGet`] follows the link it carries, which has
-//! to stay on the Graph origin.
+//! [`v1::page::msgraph_page_get`] follows the link it carries, one
+//! `HttpSend` per page, which has to stay on the Graph origin.
 //!
 //! ## Authentication
 //!
@@ -123,61 +131,68 @@
 //! ## Logging
 //!
 //! Coroutines pair a `debug!` lifecycle line with one `trace!` per
-//! input variable in `new()`, and a `debug!` plus `trace!("out: ...")`
-//! when `resume` completes; the crate never logs above `debug!`.
+//! input variable, and a `debug!` plus `trace!("out: ...")` when they
+//! complete; the crate never logs above `debug!`. A URL is logged as its
+//! scheme, host and path, never its query, which carries the token of a
+//! link Graph issued.
 //!
 //! ## Example
 //!
-//! Running a coroutine against a caller-owned TLS stream:
+//! A host answering `HttpSend` with an HTTP stack of its own:
 //!
-//! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//!     sync::Arc,
+//! ```rust
+//! use std::pin::pin;
+//!
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     pump::{Pump, PumpState},
 //! };
+//! use io_http::{
+//!     coroutine::{Http, HttpOutput, HttpSendError, HttpSendParams, HttpYield},
+//!     rfc6750::bearer::HttpAuthBearer,
+//!     rfc9110::{response::HttpResponse, status::HttpStatusCode},
+//! };
+//! use io_msgraph::v1::rest::users::get::msgraph_user_get;
 //!
-//! use io_http::rfc6750::bearer::HttpAuthBearer;
-//! use io_msgraph::{coroutine::*, v1::rest::users::get::MsgraphUserGet};
-//! use rustls::{ClientConfig, ClientConnection, StreamOwned};
-//! use rustls_platform_verifier::ConfigVerifierExt;
+//! /// The platform's own HTTP stack.
+//! fn platform_send(
+//!     params: HttpSendParams,
+//! ) -> Result<HttpResponse, HttpSendError> {
+//!     assert_eq!(params.request.url.path(), "/v1.0/me");
+//!     let body = r#"{ "id": "U1", "userPrincipalName": "a@example.org" }"#;
 //!
-//! let config = ClientConfig::with_platform_verifier().unwrap();
-//! let server_name = "graph.microsoft.com".try_into().unwrap();
-//! let conn = ClientConnection::new(Arc::new(config), server_name).unwrap();
-//! let tcp = TcpStream::connect(("graph.microsoft.com", 443)).unwrap();
-//! let mut stream = StreamOwned::new(conn, tcp);
+//!     Ok(HttpResponse {
+//!         status: HttpStatusCode(200),
+//!         version: "HTTP/1.1".into(),
+//!         headers: Vec::new(),
+//!         body: body.as_bytes().to_vec(),
+//!     })
+//! }
 //!
 //! let auth = HttpAuthBearer::new("token");
-//! let mut coroutine = MsgraphUserGet::new(&auth, "me").unwrap();
-//!
-//! let mut arg: Option<&[u8]> = None;
-//! let mut buf = [0u8; 8192];
-//! let mut read = Vec::new();
+//! let coroutine = pin!(msgraph_user_get(Io::<Http>::new(), &auth, "me"));
+//! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
 //!
 //! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         MsgraphCoroutineState::Complete(Ok(out)) => break out,
-//!         MsgraphCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!         MsgraphCoroutineState::Yielded(MsgraphYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             read.clear();
-//!             read.extend_from_slice(&buf[..n]);
-//!             arg = Some(&read);
-//!         }
-//!         MsgraphCoroutineState::Yielded(MsgraphYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request: HttpYield::Send(params),
+//!             answer,
+//!         } => answer.reply(HttpOutput::Send(platform_send(params))),
+//!         PumpState::Yielded { .. } => unreachable!("no stream asked"),
+//!         PumpState::Complete(out) => break out.unwrap(),
 //!     }
 //! };
 //!
-//! println!("user principal name: {:?}", out.response.user_principal_name);
+//! let upn = out.response.user_principal_name.as_deref();
+//! assert_eq!(upn, Some("a@example.org"));
 //! ```
 
 extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(feature = "client")]
-pub mod coroutine;
+#[cfg(all(test, feature = "client"))]
+mod script;
 pub mod v1;

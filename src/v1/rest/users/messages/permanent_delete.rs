@@ -9,50 +9,38 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::send::{
-        MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphSend, MsgraphSendError, MsgraphSendOutput,
-        path_segment, user_path,
-    },
+use crate::v1::send::{
+    MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphRequest, MsgraphSendError, MsgraphSendOutput,
+    msgraph_send, path_segment, user_path,
 };
 
 /// Permanently deletes a Microsoft Graph message.
-pub struct MsgraphMessagePermanentDelete {
-    send: MsgraphSend<MsgraphNoResponse>,
-}
+///
+/// Permanently deletes the message `id`.
+pub async fn msgraph_message_permanent_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+) -> Result<MsgraphSendOutput<MsgraphNoResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph message permanent deletion");
+    trace!("id: {id:?}");
 
-impl MsgraphMessagePermanentDelete {
-    /// Permanently deletes the message `id`.
-    pub fn new(auth: &HttpAuthBearer, user_id: &str, id: &str) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph message permanent deletion");
-        trace!("id: {id:?}");
+    let user = user_path(user_id)?;
+    let url = Url::parse(MSGRAPH_API_BASE)?.join(&format!(
+        "{user}/messages/{}/permanentDelete",
+        path_segment(id)?
+    ))?;
+    let body = b"{}".to_vec();
+    let request = MsgraphRequest::with_method(auth, "POST", url, Some("application/json"), body);
 
-        let user = user_path(user_id)?;
-        let url = Url::parse(MSGRAPH_API_BASE)?.join(&format!(
-            "{user}/messages/{}/permanentDelete",
-            path_segment(id)?
-        ))?;
-        let body = b"{}".to_vec();
-        let send = MsgraphSend::with_method(auth, "POST", url, Some("application/json"), body);
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphMessagePermanentDelete {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphNoResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("message permanently deleted");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("message permanently deleted");
+    trace!("out: {out:?}");
+    Ok(out)
 }

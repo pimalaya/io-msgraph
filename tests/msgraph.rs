@@ -28,32 +28,31 @@
 //! task list that [`with_cleanup`] deletes however the run ends, for good
 //! rather than into Deleted Items (Graph has no such delete for a task
 //! list, which lands there); the messages sent to the mailbox itself land
-//! in its inbox and sent items, and the cleanup sweeps them by subject. With the `ical` and `vcard`
-//! features, [`ical`], [`ical_todo`] and [`vcard`] round-trip an event, a
-//! task and a contact through the projections, [`ical_instances`] writes
-//! single occurrences of a series through their instances, which
-//! [`ical_series_with_its_instances`] does from one series document, and
-//! [`ical_instance_windows`] reads over ten years in windows Graph accepts.
-//! Every resource a run creates is named `io-msgraph-test-<millis>`, and
-//! nothing else is ever written.
+//! in its inbox and sent items, and the cleanup sweeps them by subject.
+//! With the `ical` and `vcard` features, [`ical`], [`ical_todo`] and
+//! [`vcard`] round-trip an event, a task and a contact through the
+//! projections, [`ical_instances`] writes single occurrences of a series
+//! through their instances, which [`ical_series_with_its_instances`] does
+//! from one series document, and [`ical_instance_windows`] reads over ten
+//! years in windows Graph accepts. Every resource a run creates is named
+//! `io-msgraph-test-<millis>`, and nothing else is ever written.
 
-#![cfg(any(
-    feature = "rustls-ring",
-    feature = "rustls-aws",
-    feature = "native-tls"
-))]
+#![cfg(feature = "std")]
 
 use core::fmt::Debug;
 use std::{
-    borrow::Cow,
     env,
     panic::{self, AssertUnwindSafe},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use io_http::{
+    client::{HttpClient, HttpClientStd},
+    rfc9110::request::HttpRequest,
+};
 use io_msgraph::v1::{
-    client::{MsgraphClientStd, MsgraphClientStdConnectOptions, MsgraphClientStdError},
+    client::{MsgraphClient, MsgraphClientError, MsgraphClientStd, MsgraphClientStdConnectOptions},
     field::MsgraphField,
     rest::{
         batch::MsgraphBatchRequest,
@@ -78,10 +77,7 @@ use io_msgraph::v1::{
         },
     },
 };
-use io_oauth::{client::Oauth20ClientStd, rfc6749::client_credentials::*};
-use pimalaya_stream::tls::Tls;
-use secrecy::{ExposeSecret, SecretString};
-use url::Url;
+use url::{Url, form_urlencoded};
 
 /// The scope of an app-only Graph token: every application permission
 /// the app was granted.
@@ -817,7 +813,7 @@ fn ical_instance_windows() {
 
             let (start, end) = (&windows[0].0, &windows[windows.len() - 1].1);
             let status = match client.event_instances(&master.id, start, end, &params) {
-                Err(MsgraphClientStdError::Send(err)) => err.api().map(|err| err.status),
+                Err(MsgraphClientError::Send(err)) => err.api().map(|err| err.status),
                 _ => None,
             };
             assert_eq!(status, Some(400), "Graph refuses ten years at once");
@@ -1317,7 +1313,7 @@ fn errors_and_batch(client: &mut MsgraphClientStd, folder_id: &str, name: &str, 
         .expect("message delete for the error path");
 
     match client.message_get(&message.id, None, None) {
-        Err(MsgraphClientStdError::Send(err)) => {
+        Err(MsgraphClientError::Send(err)) => {
             assert_eq!(err.status(), Some(404), "a deleted message is gone: {err}");
             assert!(!err.is_retryable(), "a 404 is no transient failure");
         }
@@ -1999,7 +1995,7 @@ fn todo_task_crud(client: &mut MsgraphClientStd, list_id: &str, name: &str) {
         .todo_task_get(list_id, &created.id, None, None)
         .expect_err("a deleted task is gone");
     assert!(
-        matches!(&err, MsgraphClientStdError::Send(err) if err.status() == Some(404)),
+        matches!(&err, MsgraphClientError::Send(err) if err.status() == Some(404)),
         "got: {err:?}"
     );
 }
@@ -2319,7 +2315,7 @@ fn connect() -> MsgraphClientStd {
         ..Default::default()
     };
 
-    MsgraphClientStd::connect(token, options).expect("connect")
+    MsgraphClientStd::new(token, options)
 }
 
 /// The access token, and the mailbox it acts on unless
@@ -2353,20 +2349,32 @@ fn mint_token(tenant: &str, client_id: &str, secret: String) -> String {
         .parse()
         .expect("the token URI is a valid URL");
 
-    let mut client = Oauth20ClientStd::connect(token_uri, &Tls::default(), client_id)
-        .expect("connect to the token endpoint");
-    client.client_secret = Some(SecretString::from(secret));
+    let body = form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "client_credentials")
+        .append_pair("client_id", client_id)
+        .append_pair("client_secret", &secret)
+        .append_pair("scope", GRAPH_SCOPE)
+        .finish();
 
-    let params = Oauth20ClientCredentialsRequestParams {
-        scope: [Cow::from(GRAPH_SCOPE)].into_iter().collect(),
-    };
+    let mut request = HttpRequest::get(token_uri)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Accept", "application/json")
+        .body(body.into_bytes());
+    request.method = "POST".into();
 
-    match client
-        .request_client_credentials(params)
-        .expect("request the client credentials grant")
-    {
-        Ok(granted) => granted.access_token.expose_secret().to_owned(),
-        Err(err) => panic!("the token endpoint refused the client: {err:?}"),
+    let response = HttpClientStd::default()
+        .send(request)
+        .expect("request the client credentials grant");
+
+    let granted: serde_json::Value =
+        serde_json::from_slice(&response.body).expect("the token endpoint answers JSON");
+
+    match granted["access_token"].as_str() {
+        Some(token) if response.status.is_success() => token.to_owned(),
+        _ => panic!(
+            "the token endpoint refused the client: HTTP {}, {}",
+            *response.status, granted["error"]
+        ),
     }
 }
 

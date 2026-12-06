@@ -5,56 +5,42 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        rest::users::contact_folders::MsgraphContactFolder,
-        send::{MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, user_path},
+use crate::v1::{
+    rest::users::contact_folders::MsgraphContactFolder,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        user_path,
     },
 };
 
 /// Creates a Microsoft Graph contact folder.
-pub struct MsgraphContactFolderCreate {
-    send: MsgraphSend<MsgraphContactFolder>,
-}
+///
+/// Creates `folder`, whose `display_name` must not be empty.
+pub async fn msgraph_contact_folder_create<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    folder: &MsgraphContactFolder,
+) -> Result<MsgraphSendOutput<MsgraphContactFolder>, MsgraphSendError> {
+    debug!("prepare microsoft graph contact folder for creation");
+    trace!("folder: {folder:?}");
 
-impl MsgraphContactFolderCreate {
-    /// Creates `folder`, whose `display_name` must not be empty.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        folder: &MsgraphContactFolder,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph contact folder for creation");
-        trace!("folder: {folder:?}");
-
-        if folder.display_name.trim().is_empty() {
-            let err =
-                MsgraphSendError::InvalidRequest("Contact folder name cannot be empty".into());
-            return Err(err);
-        }
-
-        let user = user_path(user_id)?;
-        let url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/contactFolders"))?;
-        let send = MsgraphSend::post_json(auth, url, folder)?;
-
-        Ok(Self { send })
+    if folder.display_name.trim().is_empty() {
+        let err = MsgraphSendError::InvalidRequest("Contact folder name cannot be empty".into());
+        return Err(err);
     }
-}
 
-impl MsgraphCoroutine for MsgraphContactFolderCreate {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphContactFolder>, MsgraphSendError>;
+    let user = user_path(user_id)?;
+    let url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/contactFolders"))?;
+    let request = MsgraphRequest::post_json(auth, url, folder)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("contact folder created");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("contact folder created");
+    trace!("out: {out:?}");
+    Ok(out)
 }

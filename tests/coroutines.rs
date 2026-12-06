@@ -4,60 +4,72 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 
-use common::{empty_response, http_response, json_response, run, text_response};
+use common::{IO, empty_response, http_response, json_response, refused, run, text_response};
 use io_http::rfc6750::bearer::HttpAuthBearer;
 use io_msgraph::v1::{
     field::MsgraphField,
     query::to_query_pairs,
-    rest::batch::{MsgraphBatch, MsgraphBatchRequest, MsgraphBatchResponses},
+    rest::batch::{MsgraphBatchRequest, MsgraphBatchResponses, msgraph_batch},
     rest::users::{
         contact_folders::{
-            MsgraphContactFolder, create::MsgraphContactFolderCreate,
-            delete::MsgraphContactFolderDelete, list::MsgraphContactFoldersList,
+            MsgraphContactFolder, create::msgraph_contact_folder_create,
+            delete::msgraph_contact_folder_delete, list::msgraph_contact_folders_list,
         },
         contacts::{
-            MsgraphContact, create::MsgraphContactCreate, delete::MsgraphContactDelete,
-            delta::MsgraphContactsDelta, list::MsgraphContactsList,
-            list::MsgraphContactsListParams, update::MsgraphContactUpdate,
+            MsgraphContact,
+            create::msgraph_contact_create,
+            delete::msgraph_contact_delete,
+            delta::{msgraph_contacts_delta, msgraph_contacts_delta_from_link},
+            list::MsgraphContactsListParams,
+            list::msgraph_contacts_list,
+            update::msgraph_contact_update,
         },
-        get::MsgraphUserGet,
+        get::msgraph_user_get,
         mail_folders::{
-            MsgraphMailFolder, create::MsgraphMailFolderCreate, delete::MsgraphMailFolderDelete,
-            list::MsgraphMailFoldersList, list::MsgraphMailFoldersListParams,
-            permanent_delete::MsgraphMailFolderPermanentDelete, update::MsgraphMailFolderUpdate,
+            MsgraphMailFolder, create::msgraph_mail_folder_create,
+            delete::msgraph_mail_folder_delete, list::MsgraphMailFoldersListParams,
+            list::msgraph_mail_folders_list,
+            permanent_delete::msgraph_mail_folder_permanent_delete,
+            update::msgraph_mail_folder_update,
         },
         messages::{
             MsgraphEmailAddress, MsgraphMessage,
             attachments::{
-                delete::MsgraphAttachmentDelete, get_raw::MsgraphAttachmentGetRaw,
-                list::MsgraphAttachmentsList,
+                delete::msgraph_attachment_delete, get_raw::msgraph_attachment_get_raw,
+                list::msgraph_attachments_list,
             },
-            create_mime::MsgraphMessageCreateMime,
-            delta::{MsgraphMessagesDelta, MsgraphMessagesDeltaParams},
-            get::MsgraphMessageGet,
-            get_raw::MsgraphMessageGetRaw,
-            list::MsgraphMessagesList,
+            create_mime::msgraph_message_create_mime,
+            delta::{
+                MsgraphMessagesDeltaParams, msgraph_messages_delta,
+                msgraph_messages_delta_from_link, msgraph_messages_delta_with_params,
+            },
+            get::msgraph_message_get,
+            get_raw::msgraph_message_get_raw,
             list::MsgraphMessagesListParams,
-            r#move::MsgraphMessageMove,
-            update::MsgraphMessageUpdate,
+            list::msgraph_messages_list,
+            r#move::msgraph_message_move,
+            update::msgraph_message_update,
         },
-        send_mail::MsgraphMailSendMime,
+        send_mail::msgraph_mail_send_mime,
     },
     send::{MsgraphSendError, parse_api_error},
 };
 
-fn auth() -> HttpAuthBearer {
-    HttpAuthBearer::new("test-token")
+/// The credential every request carries, living as long as the
+/// coroutines borrowing it.
+fn auth() -> &'static HttpAuthBearer {
+    static AUTH: LazyLock<HttpAuthBearer> = LazyLock::new(|| HttpAuthBearer::new("test-token"));
+    &AUTH
 }
 
 #[test]
 fn gets_user() {
     let body = r#"{"id":"abc","displayName":"Alice","mail":"alice@example.com","userPrincipalName":"alice@example.com"}"#;
 
-    let mut coroutine = MsgraphUserGet::new(&auth(), "me").unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_user_get(IO, auth(), "me");
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
     let request = String::from_utf8_lossy(&written);
@@ -75,8 +87,9 @@ fn mail_folders_list_parses_value() {
         ]
     }"#;
 
-    let mut coroutine = MsgraphMailFoldersList::new(&auth(), "me", &Default::default()).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let params = Default::default();
+    let coroutine = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
     let request = String::from_utf8_lossy(&written);
@@ -112,8 +125,8 @@ fn batch_posts_requests_and_parses_responses() {
             ..Default::default()
         },
     ];
-    let mut coroutine = MsgraphBatch::new(&auth(), &requests).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_batch(IO, auth(), &requests);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let mut responses = result.unwrap().response.responses;
 
     let request = String::from_utf8_lossy(&written);
@@ -132,6 +145,7 @@ fn batch_posts_requests_and_parses_responses() {
     );
 }
 
+/// Line breaks and missing padding decode, a stray byte fails.
 #[test]
 fn batch_response_decodes_base64_bodies_and_retry_after() {
     let body = r#"{
@@ -168,11 +182,9 @@ fn batch_response_decodes_base64_bodies_and_retry_after() {
     assert_eq!(err.status(), Some(429));
     assert_eq!(err.retry_after(), Some(Duration::from_secs(7)));
     assert!(err.is_retryable());
-    assert!(err.api().unwrap().keep_alive);
 
     assert_eq!(next().retry_after(), None);
 
-    // NOTE: line breaks and missing padding decode, a stray byte fails
     assert_eq!(next().bytes().unwrap(), b"Subject: Hi\r\n\r\nHello");
     assert!(matches!(
         next().bytes(),
@@ -189,17 +201,17 @@ fn batch_rejects_empty_oversized_and_duplicate_ids() {
         ..Default::default()
     };
 
-    let empty = MsgraphBatch::new(&auth(), &[]);
+    let empty = refused(msgraph_batch(IO, auth(), &[]));
     assert!(matches!(empty, Err(MsgraphSendError::InvalidRequest(_))));
 
     let oversized: Vec<_> = (0..21).map(|i| request(&i.to_string())).collect();
-    let oversized = MsgraphBatch::new(&auth(), &oversized);
+    let oversized = refused(msgraph_batch(IO, auth(), &oversized));
     assert!(matches!(
         oversized,
         Err(MsgraphSendError::InvalidRequest(_))
     ));
 
-    let duplicate = MsgraphBatch::new(&auth(), &[request("1"), request("1")]);
+    let duplicate = refused(msgraph_batch(IO, auth(), &[request("1"), request("1")]));
     assert!(matches!(
         duplicate,
         Err(MsgraphSendError::InvalidRequest(_))
@@ -214,8 +226,8 @@ fn creates_folder_posts_display_name() {
         display_name: "todo".into(),
         ..Default::default()
     };
-    let mut coroutine = MsgraphMailFolderCreate::new(&auth(), "me", &folder).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 201 Created", body));
+    let coroutine = msgraph_mail_folder_create(IO, auth(), "me", &folder);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 201 Created", body));
 
     assert_eq!(result.unwrap().response.id, "AAA");
 
@@ -233,20 +245,20 @@ fn rejects_empty_folder_name() {
         display_name: "  ".into(),
         ..Default::default()
     };
-    let result = MsgraphMailFolderCreate::new(&auth(), "me", &folder);
+    let result = refused(msgraph_mail_folder_create(IO, auth(), "me", &folder));
     assert!(matches!(result, Err(MsgraphSendError::InvalidRequest(_))));
 }
 
 #[test]
 fn rejects_a_user_id_url_resolution_drops() {
     for user_id in ["", ".", ".."] {
-        let user = MsgraphUserGet::new(&auth(), user_id);
+        let user = refused(msgraph_user_get(IO, auth(), user_id));
         assert!(
             matches!(user, Err(MsgraphSendError::InvalidRequest(_))),
             "{user_id:?}"
         );
 
-        let folder = MsgraphMailFolderDelete::new(&auth(), user_id, "AAA");
+        let folder = refused(msgraph_mail_folder_delete(IO, auth(), user_id, "AAA"));
         assert!(
             matches!(folder, Err(MsgraphSendError::InvalidRequest(_))),
             "{user_id:?}"
@@ -259,15 +271,15 @@ fn a_token_holding_a_line_break_never_reaches_the_wire() {
     let auth = HttpAuthBearer::new("test-token\r\nX-Injected: 1");
     let response = empty_response("HTTP/1.1 204 No Content");
 
-    let mut coroutine = MsgraphUserGet::new(&auth, "me").unwrap();
-    let (result, written) = run(&mut coroutine, &response);
+    let coroutine = msgraph_user_get(IO, &auth, "me");
+    let (result, written) = run(coroutine, &response);
     let err = result.unwrap_err();
     assert!(matches!(err, MsgraphSendError::InvalidRequest(_)), "{err}");
     assert!(!err.to_string().contains("X-Injected"), "{err}");
     assert!(written.is_empty());
 
-    let mut coroutine = MsgraphMessageGetRaw::new(&auth, "me", "ID123").unwrap();
-    let (result, written) = run(&mut coroutine, &response);
+    let coroutine = msgraph_message_get_raw(IO, &auth, "me", "ID123");
+    let (result, written) = run(coroutine, &response);
     let err = result.unwrap_err();
     assert!(matches!(err, MsgraphSendError::InvalidRequest(_)), "{err}");
     assert!(written.is_empty());
@@ -275,8 +287,8 @@ fn a_token_holding_a_line_break_never_reaches_the_wire() {
 
 #[test]
 fn deletes_folder_issues_delete() {
-    let mut coroutine = MsgraphMailFolderDelete::new(&auth(), "me", "AAA").unwrap();
-    let (result, written) = run(&mut coroutine, &empty_response("HTTP/1.1 204 No Content"));
+    let coroutine = msgraph_mail_folder_delete(IO, auth(), "me", "AAA");
+    let (result, written) = run(coroutine, &empty_response("HTTP/1.1 204 No Content"));
 
     result.unwrap();
 
@@ -291,8 +303,8 @@ fn deletes_folder_issues_delete() {
 /// without a body (400) or without its type (400 again).
 #[test]
 fn permanent_delete_posts_an_empty_object() {
-    let mut coroutine = MsgraphMailFolderPermanentDelete::new(&auth(), "me", "AAA").unwrap();
-    let (result, written) = run(&mut coroutine, &empty_response("HTTP/1.1 204 No Content"));
+    let coroutine = msgraph_mail_folder_permanent_delete(IO, auth(), "me", "AAA");
+    let (result, written) = run(coroutine, &empty_response("HTTP/1.1 204 No Content"));
 
     result.unwrap();
 
@@ -308,6 +320,7 @@ fn permanent_delete_posts_an_empty_object() {
     assert!(request.ends_with("\r\n\r\n{}"), "got: {request}");
 }
 
+/// Unset params do not appear.
 #[test]
 fn messages_list_builds_odata_query() {
     let params = MsgraphMessagesListParams {
@@ -317,9 +330,9 @@ fn messages_list_builds_odata_query() {
         ..Default::default()
     };
 
-    let mut coroutine = MsgraphMessagesList::new(&auth(), "me", Some("inbox"), &params).unwrap();
+    let coroutine = msgraph_messages_list(IO, auth(), "me", Some("inbox"), &params, None);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
     );
     assert!(result.is_ok());
@@ -329,7 +342,6 @@ fn messages_list_builds_odata_query() {
     assert!(request.contains("%24top=2"));
     assert!(request.contains("%24select=id%2Csubject%2CisRead"));
     assert!(request.contains("%24orderby=receivedDateTime+desc"));
-    // NOTE: unset params do not appear
     assert!(!request.contains("%24skip"));
     assert!(!request.contains("%24filter"));
     assert!(!request.contains("%24expand"));
@@ -353,8 +365,8 @@ fn messages_list_expands_an_extended_property() {
         ..Default::default()
     };
 
-    let mut coroutine = MsgraphMessagesList::new(&auth(), "me", Some("inbox"), &params).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_messages_list(IO, auth(), "me", Some("inbox"), &params, None);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let value = result.unwrap().response.value;
 
     let request = String::from_utf8_lossy(&written);
@@ -399,8 +411,8 @@ fn messages_list_selects_internet_message_headers() {
         ..Default::default()
     };
 
-    let mut coroutine = MsgraphMessagesList::new(&auth(), "me", Some("inbox"), &params).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_messages_list(IO, auth(), "me", Some("inbox"), &params, None);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let value = result.unwrap().response.value;
 
     let request = String::from_utf8_lossy(&written);
@@ -450,8 +462,8 @@ fn messages_delta_parses_changes_and_removals() {
         "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages/delta?$skiptoken=abc"
     }"#;
 
-    let mut coroutine = MsgraphMessagesDelta::new(&auth(), "me", None, None).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_messages_delta(IO, auth(), "me", None, None, None);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
     let request = String::from_utf8_lossy(&written);
@@ -499,8 +511,8 @@ fn messages_delta_from_link_closes_round_with_delta_link() {
     }"#;
 
     let link = "https://graph.microsoft.com/v1.0/me/messages/delta?$skiptoken=abc";
-    let mut coroutine = MsgraphMessagesDelta::from_link(&auth(), link).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_messages_delta_from_link(IO, auth(), link, None);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
     let request = String::from_utf8_lossy(&written);
@@ -520,10 +532,16 @@ fn messages_delta_from_link_closes_round_with_delta_link() {
 
 #[test]
 fn messages_delta_builds_folder_scoped_url_with_select() {
-    let mut coroutine =
-        MsgraphMessagesDelta::new(&auth(), "me", Some("inbox"), Some("id,subject,isRead")).unwrap();
+    let coroutine = msgraph_messages_delta(
+        IO,
+        auth(),
+        "me",
+        Some("inbox"),
+        Some("id,subject,isRead"),
+        None,
+    );
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
     );
     assert!(result.is_ok());
@@ -541,9 +559,9 @@ fn messages_delta_builds_folder_scoped_url_with_select() {
 
 #[test]
 fn messages_delta_addresses_explicit_user() {
-    let mut coroutine = MsgraphMessagesDelta::new(&auth(), "USER1", None, None).unwrap();
+    let coroutine = msgraph_messages_delta(IO, auth(), "USER1", None, None, None);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
     );
     assert!(result.is_ok());
@@ -555,6 +573,7 @@ fn messages_delta_addresses_explicit_user() {
     );
 }
 
+/// The page size is a header, never a query option.
 #[test]
 fn messages_delta_prefers_page_size_on_first_and_next_requests() {
     let params = MsgraphMessagesDeltaParams {
@@ -563,10 +582,9 @@ fn messages_delta_prefers_page_size_on_first_and_next_requests() {
         expand: Some("singleValueExtendedProperties($filter=id eq 'Integer 0x0E08')"),
         max_page_size: Some(1000),
     };
-    let mut coroutine =
-        MsgraphMessagesDelta::with_params(&auth(), "me", Some("inbox"), &params).unwrap();
+    let coroutine = msgraph_messages_delta_with_params(IO, auth(), "me", Some("inbox"), &params);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
     );
     assert!(result.is_ok());
@@ -588,7 +606,6 @@ fn messages_delta_prefers_page_size_on_first_and_next_requests() {
         request.contains("%24expand=singleValueExtendedProperties"),
         "got: {request}"
     );
-    // NOTE: the page size is a header, never a query option
     assert!(!request.contains("max_page_size"), "got: {request}");
     assert!(
         request.contains("\r\nPrefer: odata.maxpagesize=1000\r\n"),
@@ -597,11 +614,9 @@ fn messages_delta_prefers_page_size_on_first_and_next_requests() {
 
     let link =
         "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=abc";
-    let mut coroutine = MsgraphMessagesDelta::from_link(&auth(), link)
-        .unwrap()
-        .max_page_size(1000);
+    let coroutine = msgraph_messages_delta_from_link(IO, auth(), link, Some(1000));
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
     );
     assert!(result.is_ok());
@@ -614,12 +629,33 @@ fn messages_delta_prefers_page_size_on_first_and_next_requests() {
     );
 }
 
+/// The first request of a round started without params asks the page
+/// size given last, as every coroutine whose master had the builder.
+#[test]
+fn messages_delta_takes_the_page_size_last() {
+    let coroutine = msgraph_messages_delta(IO, auth(), "me", None, None, Some(25));
+    let (result, written) = run(
+        coroutine,
+        &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
+    );
+    assert!(result.is_ok());
+
+    let request = String::from_utf8_lossy(&written);
+    assert!(
+        request.starts_with("GET /v1.0/me/messages/delta"),
+        "got: {request}"
+    );
+    assert!(
+        request.contains("\r\nPrefer: odata.maxpagesize=25\r\n"),
+        "got: {request}"
+    );
+}
+
 #[test]
 fn messages_delta_prefers_nothing_unless_asked() {
-    let mut coroutine =
-        MsgraphMessagesDelta::new(&auth(), "me", Some("inbox"), Some("id")).unwrap();
+    let coroutine = msgraph_messages_delta(IO, auth(), "me", Some("inbox"), Some("id"), None);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
     );
     assert!(result.is_ok());
@@ -628,9 +664,9 @@ fn messages_delta_prefers_nothing_unless_asked() {
     assert!(!request.contains("%24filter"), "got: {request}");
 
     let link = "https://graph.microsoft.com/v1.0/me/messages/delta?$skiptoken=abc";
-    let mut coroutine = MsgraphMessagesDelta::from_link(&auth(), link).unwrap();
+    let coroutine = msgraph_messages_delta_from_link(IO, auth(), link, None);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
     );
     assert!(result.is_ok());
@@ -640,13 +676,11 @@ fn messages_delta_prefers_nothing_unless_asked() {
 
 #[test]
 fn contacts_and_events_delta_prefer_page_size_when_asked() {
-    use io_msgraph::v1::rest::users::events::delta::MsgraphEventsDelta;
+    use io_msgraph::v1::rest::users::events::delta::msgraph_events_delta_from_link;
 
-    let mut contacts = MsgraphContactsDelta::new(&auth(), "me", None, Some("id"))
-        .unwrap()
-        .max_page_size(500);
+    let contacts = msgraph_contacts_delta(IO, auth(), "me", None, Some("id"), Some(500));
     let (result, written) = run(
-        &mut contacts,
+        contacts,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
     );
     assert!(result.is_ok());
@@ -657,11 +691,9 @@ fn contacts_and_events_delta_prefer_page_size_when_asked() {
     );
 
     let link = "https://graph.microsoft.com/v1.0/me/calendarView/delta?$skiptoken=abc";
-    let mut events = MsgraphEventsDelta::from_link(&auth(), link)
-        .unwrap()
-        .max_page_size(200);
+    let events = msgraph_events_delta_from_link(IO, auth(), link, Some(200));
     let (result, written) = run(
-        &mut events,
+        events,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
     );
     assert!(result.is_ok());
@@ -680,8 +712,8 @@ fn updates_message_patches_is_read() {
         is_read: Some(true),
         ..Default::default()
     };
-    let mut coroutine = MsgraphMessageUpdate::new(&auth(), "me", "ID1", &patch).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_message_update(IO, auth(), "me", "ID1", &patch);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
 
     assert_eq!(result.unwrap().response.is_read, Some(true));
 
@@ -697,8 +729,8 @@ fn updates_message_patches_is_read() {
 fn move_posts_destination_id() {
     let body = r#"{ "id": "NEW" }"#;
 
-    let mut coroutine = MsgraphMessageMove::new(&auth(), "me", "ID1", "archive").unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 201 Created", body));
+    let coroutine = msgraph_message_move(IO, auth(), "me", "ID1", "archive");
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 201 Created", body));
 
     assert_eq!(result.unwrap().response.id, "NEW");
 
@@ -722,15 +754,15 @@ fn message_get_selects_and_expands_only_when_asked() {
         ]
     }"#;
 
-    let mut coroutine = MsgraphMessageGet::new(
-        &auth(),
+    let coroutine = msgraph_message_get(
+        IO,
+        auth(),
         "me",
         "MSG1",
         Some("internetMessageHeaders"),
         Some("x"),
-    )
-    .unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    );
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let message = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -747,9 +779,9 @@ fn message_get_selects_and_expands_only_when_asked() {
         "multipart/report"
     );
 
-    let mut coroutine = MsgraphMessageGet::new(&auth(), "me", "MSG1", None, None).unwrap();
+    let coroutine = msgraph_message_get(IO, auth(), "me", "MSG1", None, None);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "id": "MSG1" }"#),
     );
     assert!(result.is_ok());
@@ -765,8 +797,8 @@ fn message_get_selects_and_expands_only_when_asked() {
 fn message_get_raw_returns_mime_bytes() {
     let mime = b"From: a@b.c\r\nSubject: hi\r\n\r\nbody\r\n";
 
-    let mut coroutine = MsgraphMessageGetRaw::new(&auth(), "me", "ID123").unwrap();
-    let (result, written) = run(&mut coroutine, &text_response("HTTP/1.1 200 OK", mime));
+    let coroutine = msgraph_message_get_raw(IO, auth(), "me", "ID123");
+    let (result, written) = run(coroutine, &text_response("HTTP/1.1 200 OK", mime));
     let out = result.unwrap();
 
     let request = String::from_utf8_lossy(&written);
@@ -774,18 +806,18 @@ fn message_get_raw_returns_mime_bytes() {
     assert_eq!(out.response, mime);
 }
 
+/// The body is the base64 (standard) of the MIME, as Graph requires.
 #[test]
 fn send_mail_mime_base64_encodes_body() {
     let mime = b"From: a@b.c\r\nSubject: hi\r\n\r\nbody";
 
-    let mut coroutine = MsgraphMailSendMime::new(&auth(), "me", mime).unwrap();
-    let (result, written) = run(&mut coroutine, &empty_response("HTTP/1.1 202 Accepted"));
+    let coroutine = msgraph_mail_send_mime(IO, auth(), "me", mime);
+    let (result, written) = run(coroutine, &empty_response("HTTP/1.1 202 Accepted"));
     assert!(result.is_ok());
 
     let request = String::from_utf8_lossy(&written);
     assert!(request.contains("POST /v1.0/me/sendMail"));
     assert!(request.contains("Content-Type: text/plain"));
-    // NOTE: base64 (standard) of the MIME, as Graph requires
     let expected = "RnJvbTogYUBiLmMNClN1YmplY3Q6IGhpDQoNCmJvZHk=";
     assert!(request.contains(expected));
 }
@@ -795,11 +827,9 @@ fn api_error_envelope_is_surfaced() {
     let body =
         r#"{ "error": { "code": "ErrorItemNotFound", "message": "The folder does not exist." } }"#;
 
-    let mut coroutine = MsgraphMailFoldersList::new(&auth(), "me", &Default::default()).unwrap();
-    let (result, _) = run(
-        &mut coroutine,
-        &json_response("HTTP/1.1 404 Not Found", body),
-    );
+    let params = Default::default();
+    let coroutine = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let (result, _) = run(coroutine, &json_response("HTTP/1.1 404 Not Found", body));
 
     match result.unwrap_err() {
         MsgraphSendError::Api(err) => {
@@ -825,15 +855,15 @@ fn an_api_error_carries_what_its_headers_ask() {
         body.as_bytes(),
     );
 
-    let mut coroutine = MsgraphMailFoldersList::new(&auth(), "me", &Default::default()).unwrap();
-    let err = run(&mut coroutine, &throttled).0.unwrap_err();
+    let params = Default::default();
+    let coroutine = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let err = run(coroutine, &throttled).0.unwrap_err();
 
     assert_eq!(err.retry_after(), Some(Duration::from_secs(17)));
     assert!(err.is_throttled());
     let api = err.api().unwrap();
     assert_eq!(api.method, "GET");
     assert_eq!(api.request_id.as_deref(), Some("9f1c2d3e"));
-    assert!(!api.keep_alive);
 
     let challenge = r#"Bearer realm="", error="insufficient_claims", claims="eyJhY2Nlc3M""#;
     let unauthorized = http_response(
@@ -846,14 +876,14 @@ fn an_api_error_carries_what_its_headers_ask() {
         body.as_bytes(),
     );
 
-    let mut coroutine = MsgraphMailFoldersList::new(&auth(), "me", &Default::default()).unwrap();
-    let err = run(&mut coroutine, &unauthorized).0.unwrap_err();
+    let params = Default::default();
+    let coroutine = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let err = run(coroutine, &unauthorized).0.unwrap_err();
 
     let api = err.api().unwrap();
     assert_eq!(api.www_authenticate.as_deref(), Some(challenge));
     assert_eq!(api.request_id.as_deref(), Some("from-the-body"));
     assert_eq!(api.retry_after, None);
-    assert!(api.keep_alive);
     assert!(!err.is_retryable());
 }
 
@@ -868,8 +898,9 @@ fn a_response_carries_its_headers() {
         br#"{ "value": [] }"#,
     );
 
-    let mut coroutine = MsgraphMailFoldersList::new(&auth(), "me", &Default::default()).unwrap();
-    let out = run(&mut coroutine, &answered).0.unwrap();
+    let params = Default::default();
+    let coroutine = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let out = run(coroutine, &answered).0.unwrap();
 
     let applied = out
         .headers
@@ -903,8 +934,8 @@ fn updates_folder_patches_display_name() {
         display_name: "renamed".into(),
         ..Default::default()
     };
-    let mut coroutine = MsgraphMailFolderUpdate::new(&auth(), "me", "AAA", &folder).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_mail_folder_update(IO, auth(), "me", "AAA", &folder);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
 
     assert_eq!(result.unwrap().response.display_name, "renamed");
 
@@ -924,8 +955,8 @@ fn create_mime_base64_encodes_to_messages() {
     let mime = b"From: a@b.c\r\nSubject: hi\r\n\r\nbody";
     let body = r#"{ "id": "DRAFT1", "isDraft": true }"#;
 
-    let mut coroutine = MsgraphMessageCreateMime::new(&auth(), "me", None, mime).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 201 Created", body));
+    let coroutine = msgraph_message_create_mime(IO, auth(), "me", None, mime);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 201 Created", body));
 
     assert_eq!(result.unwrap().response.id, "DRAFT1");
 
@@ -947,8 +978,8 @@ fn lists_message_attachments() {
         ]
     }"#;
 
-    let mut coroutine = MsgraphAttachmentsList::new(&auth(), "me", "ID1").unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_attachments_list(IO, auth(), "me", "ID1");
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
     let request = String::from_utf8_lossy(&written);
@@ -965,8 +996,8 @@ fn lists_message_attachments() {
 fn attachment_get_raw_returns_bytes() {
     let content = b"%PDF-1.7 ...";
 
-    let mut coroutine = MsgraphAttachmentGetRaw::new(&auth(), "me", "ID1", "ATT1").unwrap();
-    let (result, written) = run(&mut coroutine, &text_response("HTTP/1.1 200 OK", content));
+    let coroutine = msgraph_attachment_get_raw(IO, auth(), "me", "ID1", "ATT1");
+    let (result, written) = run(coroutine, &text_response("HTTP/1.1 200 OK", content));
     let out = result.unwrap();
 
     let request = String::from_utf8_lossy(&written);
@@ -979,8 +1010,8 @@ fn attachment_get_raw_returns_bytes() {
 
 #[test]
 fn deletes_attachment_issues_delete() {
-    let mut coroutine = MsgraphAttachmentDelete::new(&auth(), "me", "ID1", "ATT1").unwrap();
-    let (result, written) = run(&mut coroutine, &empty_response("HTTP/1.1 204 No Content"));
+    let coroutine = msgraph_attachment_delete(IO, auth(), "me", "ID1", "ATT1");
+    let (result, written) = run(coroutine, &empty_response("HTTP/1.1 204 No Content"));
 
     result.unwrap();
 
@@ -1000,8 +1031,9 @@ fn contact_folders_list_parses_value() {
         ]
     }"#;
 
-    let mut coroutine = MsgraphContactFoldersList::new(&auth(), "me", &Default::default()).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let params = Default::default();
+    let coroutine = msgraph_contact_folders_list(IO, auth(), "me", &params);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
     let request = String::from_utf8_lossy(&written);
@@ -1024,8 +1056,8 @@ fn creates_contact_folder_posts_display_name() {
         display_name: "friends".into(),
         ..Default::default()
     };
-    let mut coroutine = MsgraphContactFolderCreate::new(&auth(), "me", &folder).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 201 Created", body));
+    let coroutine = msgraph_contact_folder_create(IO, auth(), "me", &folder);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 201 Created", body));
 
     assert_eq!(result.unwrap().response.id, "AAA");
 
@@ -1043,14 +1075,14 @@ fn rejects_empty_contact_folder_name() {
         display_name: "  ".into(),
         ..Default::default()
     };
-    let result = MsgraphContactFolderCreate::new(&auth(), "me", &folder);
+    let result = refused(msgraph_contact_folder_create(IO, auth(), "me", &folder));
     assert!(matches!(result, Err(MsgraphSendError::InvalidRequest(_))));
 }
 
 #[test]
 fn deletes_contact_folder_issues_delete() {
-    let mut coroutine = MsgraphContactFolderDelete::new(&auth(), "me", "AAA").unwrap();
-    let (result, written) = run(&mut coroutine, &empty_response("HTTP/1.1 204 No Content"));
+    let coroutine = msgraph_contact_folder_delete(IO, auth(), "me", "AAA");
+    let (result, written) = run(coroutine, &empty_response("HTTP/1.1 204 No Content"));
 
     result.unwrap();
 
@@ -1061,6 +1093,7 @@ fn deletes_contact_folder_issues_delete() {
     );
 }
 
+/// Unset params do not appear.
 #[test]
 fn contacts_list_builds_odata_query() {
     let params = MsgraphContactsListParams {
@@ -1070,9 +1103,9 @@ fn contacts_list_builds_odata_query() {
         ..Default::default()
     };
 
-    let mut coroutine = MsgraphContactsList::new(&auth(), "me", Some("AAA"), &params).unwrap();
+    let coroutine = msgraph_contacts_list(IO, auth(), "me", Some("AAA"), &params, None);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
     );
     assert!(result.is_ok());
@@ -1082,7 +1115,6 @@ fn contacts_list_builds_odata_query() {
     assert!(request.contains("%24top=5"));
     assert!(request.contains("%24select=id%2CdisplayName%2CemailAddresses"));
     assert!(request.contains("%24orderby=displayName"));
-    // NOTE: unset params do not appear
     assert!(!request.contains("%24skip"));
     assert!(!request.contains("%24filter"));
 }
@@ -1097,8 +1129,8 @@ fn contacts_delta_parses_changes_and_removals() {
         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/contacts/delta?$deltatoken=xyz"
     }"#;
 
-    let mut coroutine = MsgraphContactsDelta::new(&auth(), "me", Some("AAA"), Some("id")).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_contacts_delta(IO, auth(), "me", Some("AAA"), Some("id"), None);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap();
 
     let request = String::from_utf8_lossy(&written);
@@ -1122,24 +1154,25 @@ fn contacts_delta_parses_changes_and_removals() {
     );
 }
 
+/// The link carries the folder, the select and the token, so none of
+/// them are rebuilt.
 #[test]
 fn contacts_delta_from_link_requests_it_verbatim() {
     let link =
         "https://graph.microsoft.com/v1.0/me/contactFolders('AAA')/contacts/delta?$deltatoken=xyz";
-    let mut coroutine = MsgraphContactsDelta::from_link(&auth(), link).unwrap();
+    let coroutine = msgraph_contacts_delta_from_link(IO, auth(), link, None);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
     );
     assert!(result.is_ok());
 
-    // NOTE: the link carries the folder, the select and the token, so
-    // none of them are rebuilt.
     let request = String::from_utf8_lossy(&written);
     assert!(request.contains("/contacts/delta"), "got: {request}");
     assert!(request.contains("deltatoken=xyz"), "got: {request}");
 }
 
+/// Unset fields do not appear in the JSON body.
 #[test]
 fn creates_contact_posts_email_addresses() {
     let body = r#"{ "id": "CT1", "givenName": "Alice" }"#;
@@ -1152,8 +1185,8 @@ fn creates_contact_posts_email_addresses() {
         }]),
         ..Default::default()
     };
-    let mut coroutine = MsgraphContactCreate::new(&auth(), "me", None, &contact).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 201 Created", body));
+    let coroutine = msgraph_contact_create(IO, auth(), "me", None, &contact);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 201 Created", body));
 
     assert_eq!(result.unwrap().response.id, "CT1");
 
@@ -1172,7 +1205,6 @@ fn creates_contact_posts_email_addresses() {
         ),
         "got: {request}"
     );
-    // NOTE: unset fields do not appear in the JSON body
     assert!(!request.contains("\"surname\""), "got: {request}");
 }
 
@@ -1184,8 +1216,8 @@ fn updates_contact_patches_given_name() {
         given_name: MsgraphField::Set("Bob".into()),
         ..Default::default()
     };
-    let mut coroutine = MsgraphContactUpdate::new(&auth(), "me", "CT1", &patch).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_contact_update(IO, auth(), "me", "CT1", &patch);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
 
     assert_eq!(result.unwrap().response.given_name.as_deref(), Some("Bob"));
 
@@ -1199,8 +1231,8 @@ fn updates_contact_patches_given_name() {
 
 #[test]
 fn deletes_contact_issues_delete() {
-    let mut coroutine = MsgraphContactDelete::new(&auth(), "me", "CT1").unwrap();
-    let (result, written) = run(&mut coroutine, &empty_response("HTTP/1.1 204 No Content"));
+    let coroutine = msgraph_contact_delete(IO, auth(), "me", "CT1");
+    let (result, written) = run(coroutine, &empty_response("HTTP/1.1 204 No Content"));
 
     result.unwrap();
 
@@ -1228,15 +1260,15 @@ fn query_pairs_rename_to_odata_options() {
 #[test]
 fn calendars_list_parses_value() {
     use io_msgraph::v1::rest::users::calendars::list::{
-        MsgraphCalendarsList, MsgraphCalendarsListParams,
+        MsgraphCalendarsListParams, msgraph_calendars_list,
     };
 
     let body = r##"{ "value": [
         { "id": "CAL1", "name": "Calendar", "isDefaultCalendar": true, "hexColor": "#ff0000" }
     ] }"##;
     let params = MsgraphCalendarsListParams::default();
-    let mut coroutine = MsgraphCalendarsList::new(&auth(), "me", &params).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_calendars_list(IO, auth(), "me", &params);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -1253,7 +1285,7 @@ fn calendars_list_parses_value() {
 fn event_get_parses_a_series_master() {
     use io_msgraph::v1::rest::users::events::{
         MsgraphDayOfWeek, MsgraphEventType, MsgraphRecurrencePatternType,
-        MsgraphRecurrenceRangeType, get::MsgraphEventGet,
+        MsgraphRecurrenceRangeType, get::msgraph_event_get,
     };
 
     let body = r#"{
@@ -1273,8 +1305,8 @@ fn event_get_parses_a_series_master() {
             { "type": "required", "status": { "response": "accepted" }, "emailAddress": { "name": "Bob", "address": "bob@x.org" } }
         ]
     }"#;
-    let mut coroutine = MsgraphEventGet::new(&auth(), "me", "EV1", None, Some("x")).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_event_get(IO, auth(), "me", "EV1", None, Some("x"));
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let event = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -1308,15 +1340,15 @@ fn event_get_parses_a_series_master() {
 
 #[test]
 fn event_create_posts_into_the_named_calendar() {
-    use io_msgraph::v1::rest::users::events::{MsgraphEvent, create::MsgraphEventCreate};
+    use io_msgraph::v1::rest::users::events::{MsgraphEvent, create::msgraph_event_create};
 
     let event = MsgraphEvent {
         subject: MsgraphField::Set("Lunch".into()),
         ..Default::default()
     };
-    let mut coroutine = MsgraphEventCreate::new(&auth(), "me", Some("CAL1"), &event).unwrap();
+    let coroutine = msgraph_event_create(IO, auth(), "me", Some("CAL1"), &event);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 201 Created", r#"{ "id": "EV2" }"#),
     );
     assert_eq!(result.unwrap().response.id, "EV2");
@@ -1334,16 +1366,16 @@ fn event_create_posts_into_the_named_calendar() {
 
 #[test]
 fn event_update_patches_only_what_is_set_or_cleared() {
-    use io_msgraph::v1::rest::users::events::{MsgraphEvent, update::MsgraphEventUpdate};
+    use io_msgraph::v1::rest::users::events::{MsgraphEvent, update::msgraph_event_update};
 
     let event = MsgraphEvent {
         subject: MsgraphField::Set("Lunch".into()),
         location: MsgraphField::Null,
         ..Default::default()
     };
-    let mut coroutine = MsgraphEventUpdate::new(&auth(), "me", "EV2", &event).unwrap();
+    let coroutine = msgraph_event_update(IO, auth(), "me", "EV2", &event);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "id": "EV2" }"#),
     );
     assert!(result.is_ok());
@@ -1366,12 +1398,12 @@ fn event_update_patches_only_what_is_set_or_cleared() {
 #[test]
 fn a_series_reaches_its_instances_through_the_coroutines() {
     use io_msgraph::v1::rest::users::events::{
-        create::MsgraphEventCreate,
-        delete::MsgraphEventDelete,
+        create::msgraph_event_create,
+        delete::msgraph_event_delete,
         ical::{MSGRAPH_EVENT_ICAL_SELECT, MsgraphEventInstanceAction, MsgraphEventSeries},
-        instances::MsgraphEventInstances,
+        instances::msgraph_event_instances,
         list::MsgraphEventsListParams,
-        update::MsgraphEventUpdate,
+        update::msgraph_event_update,
     };
 
     let document = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
@@ -1385,10 +1417,9 @@ fn a_series_reaches_its_instances_through_the_coroutines() {
         END:VEVENT\r\nEND:VCALENDAR\r\n";
     let series = MsgraphEventSeries::create_from_ical(document.as_bytes()).unwrap();
 
-    let mut coroutine =
-        MsgraphEventCreate::new(&auth(), "me", Some("CAL1"), &series.master).unwrap();
+    let coroutine = msgraph_event_create(IO, auth(), "me", Some("CAL1"), &series.master);
     let created = json_response("HTTP/1.1 201 Created", r#"{ "id": "SM1" }"#);
-    let master = run(&mut coroutine, &created).0.unwrap().response;
+    let master = run(coroutine, &created).0.unwrap().response;
 
     let listing = json_response(
         "HTTP/1.1 200 OK",
@@ -1407,9 +1438,8 @@ fn a_series_reaches_its_instances_through_the_coroutines() {
     let mut requests = Vec::new();
     for change in &series.instances {
         let (start, end) = &change.window;
-        let mut coroutine =
-            MsgraphEventInstances::new(&auth(), "me", &master.id, start, end, &params).unwrap();
-        let instances = run(&mut coroutine, &listing).0.unwrap().response.value;
+        let coroutine = msgraph_event_instances(IO, auth(), "me", &master.id, start, end, &params);
+        let instances = run(coroutine, &listing).0.unwrap().response.value;
         let instance = instances
             .iter()
             .find(|instance| change.is_instance(instance))
@@ -1417,14 +1447,13 @@ fn a_series_reaches_its_instances_through_the_coroutines() {
 
         let written = match &change.action {
             MsgraphEventInstanceAction::Delete => {
-                let mut coroutine = MsgraphEventDelete::new(&auth(), "me", &instance.id).unwrap();
-                run(&mut coroutine, &empty_response("HTTP/1.1 204 No Content")).1
+                let coroutine = msgraph_event_delete(IO, auth(), "me", &instance.id);
+                run(coroutine, &empty_response("HTTP/1.1 204 No Content")).1
             }
             MsgraphEventInstanceAction::Update(patch) => {
-                let mut coroutine =
-                    MsgraphEventUpdate::new(&auth(), "me", &instance.id, patch).unwrap();
+                let coroutine = msgraph_event_update(IO, auth(), "me", &instance.id, patch);
                 let updated = json_response("HTTP/1.1 200 OK", r#"{ "id": "I2" }"#);
-                run(&mut coroutine, &updated).1
+                run(coroutine, &updated).1
             }
         };
         requests.push(String::from_utf8_lossy(&written).into_owned());
@@ -1452,23 +1481,23 @@ fn a_series_reaches_its_instances_through_the_coroutines() {
 #[test]
 fn event_instances_and_calendar_view_carry_their_window() {
     use io_msgraph::v1::rest::users::events::{
-        calendar_view::MsgraphCalendarView, instances::MsgraphEventInstances,
+        calendar_view::msgraph_calendar_view, instances::msgraph_event_instances,
         list::MsgraphEventsListParams,
     };
 
     let params = MsgraphEventsListParams::default();
     let empty = json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#);
 
-    let mut coroutine = MsgraphEventInstances::new(
-        &auth(),
+    let coroutine = msgraph_event_instances(
+        IO,
+        auth(),
         "me",
         "EV1",
         "2026-01-01T00:00:00Z",
         "2027-01-01T00:00:00Z",
         &params,
-    )
-    .unwrap();
-    let (result, written) = run(&mut coroutine, &empty);
+    );
+    let (result, written) = run(coroutine, &empty);
     assert!(result.is_ok());
     let request = String::from_utf8_lossy(&written);
     assert!(
@@ -1484,16 +1513,16 @@ fn event_instances_and_calendar_view_carry_their_window() {
         "got: {request}"
     );
 
-    let mut coroutine = MsgraphCalendarView::new(
-        &auth(),
+    let coroutine = msgraph_calendar_view(
+        IO,
+        auth(),
         "me",
         Some("CAL1"),
         "2026-01-01T00:00:00Z",
         "2027-01-01T00:00:00Z",
         &params,
-    )
-    .unwrap();
-    let (result, written) = run(&mut coroutine, &empty);
+    );
+    let (result, written) = run(coroutine, &empty);
     assert!(result.is_ok());
     let request = String::from_utf8_lossy(&written);
     assert!(
@@ -1504,7 +1533,7 @@ fn event_instances_and_calendar_view_carry_their_window() {
 
 #[test]
 fn events_delta_parses_changes_and_removals() {
-    use io_msgraph::v1::rest::users::events::delta::MsgraphEventsDelta;
+    use io_msgraph::v1::rest::users::events::delta::msgraph_events_delta;
 
     let body = r#"{
         "value": [
@@ -1513,15 +1542,16 @@ fn events_delta_parses_changes_and_removals() {
         ],
         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=abc"
     }"#;
-    let mut coroutine = MsgraphEventsDelta::new(
-        &auth(),
+    let coroutine = msgraph_events_delta(
+        IO,
+        auth(),
         "me",
         None,
         "2026-01-01T00:00:00Z",
         "2027-01-01T00:00:00Z",
-    )
-    .unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+        None,
+    );
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -1539,7 +1569,7 @@ fn events_delta_parses_changes_and_removals() {
 fn todo_lists_list_reads_the_built_in_lists() {
     use io_msgraph::v1::rest::users::todo::lists::{
         MsgraphTodoWellknownListName,
-        list::{MsgraphTodoListsList, MsgraphTodoListsListParams},
+        list::{MsgraphTodoListsListParams, msgraph_todo_lists_list},
     };
 
     let body = r#"{
@@ -1550,8 +1580,8 @@ fn todo_lists_list_reads_the_built_in_lists() {
         ]
     }"#;
     let params = MsgraphTodoListsListParams::default();
-    let mut coroutine = MsgraphTodoListsList::new(&auth(), "alice@example.com", &params).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_todo_lists_list(IO, auth(), "alice@example.com", &params);
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -1572,7 +1602,7 @@ fn todo_lists_list_reads_the_built_in_lists() {
 
 #[test]
 fn todo_task_get_expands_into_its_list() {
-    use io_msgraph::v1::rest::users::todo::tasks::get::MsgraphTodoTaskGet;
+    use io_msgraph::v1::rest::users::todo::tasks::get::msgraph_todo_task_get;
 
     let body = r#"{
         "id": "TK1",
@@ -1580,9 +1610,9 @@ fn todo_task_get_expands_into_its_list() {
         "checklistItems": [{ "displayName": "Dial", "isChecked": false, "id": "CI1" }],
         "linkedResources": [{ "webUrl": "mid:abc@example.com", "id": "LR1" }]
     }"#;
-    let mut coroutine =
-        MsgraphTodoTaskGet::new(&auth(), "me", "TL1", "TK1", None, Some("checklistItems")).unwrap();
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine =
+        msgraph_todo_task_get(IO, auth(), "me", "TL1", "TK1", None, Some("checklistItems"));
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -1597,10 +1627,12 @@ fn todo_task_get_expands_into_its_list() {
     );
 }
 
+/// A read task written back carries its etag; the edit clears the due
+/// date.
 #[test]
 fn todo_task_writes_post_and_patch_into_the_list() {
     use io_msgraph::v1::rest::users::todo::tasks::{
-        MsgraphTodoTask, create::MsgraphTodoTaskCreate, update::MsgraphTodoTaskUpdate,
+        MsgraphTodoTask, create::msgraph_todo_task_create, update::msgraph_todo_task_update,
     };
 
     let read: MsgraphTodoTask = serde_json::from_str(
@@ -1612,9 +1644,9 @@ fn todo_task_writes_post_and_patch_into_the_list() {
         ..Default::default()
     };
 
-    let mut coroutine = MsgraphTodoTaskCreate::new(&auth(), "me", "TL1", &task).unwrap();
+    let coroutine = msgraph_todo_task_create(IO, auth(), "me", "TL1", &task);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 201 Created", r#"{ "id": "TK1" }"#),
     );
     assert!(result.is_ok());
@@ -1625,16 +1657,14 @@ fn todo_task_writes_post_and_patch_into_the_list() {
     );
     assert!(request.ends_with(r#"{"title":"Call"}"#), "got: {request}");
 
-    // NOTE: a read task written back carries its etag; the edit clears the
-    // due date.
     let task = MsgraphTodoTask {
         etag: None,
         due_date_time: MsgraphField::Null,
         ..read
     };
-    let mut coroutine = MsgraphTodoTaskUpdate::new(&auth(), "me", "TL1", "TK1", &task).unwrap();
+    let coroutine = msgraph_todo_task_update(IO, auth(), "me", "TL1", "TK1", &task);
     let (result, written) = run(
-        &mut coroutine,
+        coroutine,
         &json_response("HTTP/1.1 200 OK", r#"{ "id": "TK1" }"#),
     );
     assert!(result.is_ok());
@@ -1650,13 +1680,14 @@ fn todo_task_writes_post_and_patch_into_the_list() {
     );
 }
 
+/// The first row is a removal as Graph sends it, with two defaulted
+/// fields.
 #[test]
 fn todo_tasks_delta_parses_changes_and_removals() {
     use io_msgraph::v1::rest::users::todo::tasks::{
-        MsgraphTodoTaskStatus, delta::MsgraphTodoTasksDelta,
+        MsgraphTodoTaskStatus, delta::msgraph_todo_tasks_delta,
     };
 
-    // NOTE: a removal row as Graph sends it, with two defaulted fields.
     let body = r#"{
         "value": [
             { "isReminderOn": false, "hasAttachments": false, "id": "TK2",
@@ -1667,10 +1698,8 @@ fn todo_tasks_delta_parses_changes_and_removals() {
         ],
         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/todo/lists/TL1/tasks/delta?$deltatoken=abc"
     }"#;
-    let mut coroutine = MsgraphTodoTasksDelta::new(&auth(), "me", "TL1", None)
-        .unwrap()
-        .max_page_size(50);
-    let (result, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let coroutine = msgraph_todo_tasks_delta(IO, auth(), "me", "TL1", None, Some(50));
+    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
     let out = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -1695,25 +1724,38 @@ fn todo_tasks_delta_parses_changes_and_removals() {
 
 #[test]
 fn rejects_an_attachment_over_what_one_request_takes() {
-    use io_msgraph::v1::rest::users::messages::attachments::create::MsgraphAttachmentCreate;
+    use io_msgraph::v1::rest::users::messages::attachments::create::msgraph_attachment_create;
 
     let limit = 3 * 1024 * 1024;
     let content = vec![0; limit + 1];
 
-    let fits = MsgraphAttachmentCreate::new(&auth(), "me", "ID1", "a.bin", &content[..limit], None);
-    assert!(fits.is_ok());
+    let created = json_response("HTTP/1.1 201 Created", r#"{ "id": "AT1" }"#);
+    let fits = msgraph_attachment_create(IO, auth(), "me", "ID1", "a.bin", &content[..limit], None);
+    assert!(run(fits, &created).0.is_ok());
 
-    let over = MsgraphAttachmentCreate::new(&auth(), "me", "ID1", "a.bin", &content, None);
+    let over = refused(msgraph_attachment_create(
+        IO,
+        auth(),
+        "me",
+        "ID1",
+        "a.bin",
+        &content,
+        None,
+    ));
     assert!(matches!(over, Err(MsgraphSendError::InvalidRequest(_))));
 }
 
 #[test]
 fn rejects_a_link_off_the_graph_origin() {
     use io_msgraph::v1::rest::users::{
-        events::{delta::MsgraphEventsDelta, list::MsgraphEventsList},
+        events::{delta::msgraph_events_delta_from_link, list::msgraph_events_list_from_link},
         todo::{
-            lists::{delta::MsgraphTodoListsDelta, list::MsgraphTodoListsList},
-            tasks::{delta::MsgraphTodoTasksDelta, list::MsgraphTodoTasksList},
+            lists::{
+                delta::msgraph_todo_lists_delta_from_link, list::msgraph_todo_lists_list_from_link,
+            },
+            tasks::{
+                delta::msgraph_todo_tasks_delta_from_link, list::msgraph_todo_tasks_list_from_link,
+            },
         },
     };
 
@@ -1723,18 +1765,18 @@ fn rejects_a_link_off_the_graph_origin() {
         "https://graph.microsoft.com.example.org/v1.0/me/messages/delta",
         "https://other.example/v1.0/me/messages/delta?$deltatoken=abc",
     ] {
-        let refused = [
-            MsgraphMessagesDelta::from_link(&auth(), link).err(),
-            MsgraphContactsDelta::from_link(&auth(), link).err(),
-            MsgraphEventsDelta::from_link(&auth(), link).err(),
-            MsgraphEventsList::from_link(&auth(), link).err(),
-            MsgraphTodoListsDelta::from_link(&auth(), link).err(),
-            MsgraphTodoListsList::from_link(&auth(), link).err(),
-            MsgraphTodoTasksDelta::from_link(&auth(), link).err(),
-            MsgraphTodoTasksList::from_link(&auth(), link).err(),
+        let refusals = [
+            refused(msgraph_messages_delta_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_contacts_delta_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_events_delta_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_events_list_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_todo_lists_delta_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_todo_lists_list_from_link(IO, auth(), link)).err(),
+            refused(msgraph_todo_tasks_delta_from_link(IO, auth(), link, None)).err(),
+            refused(msgraph_todo_tasks_list_from_link(IO, auth(), link, None)).err(),
         ];
 
-        for err in refused {
+        for err in refusals {
             assert!(
                 matches!(err, Some(MsgraphSendError::InvalidRequest(_))),
                 "{link}: {err:?}"
@@ -1745,21 +1787,20 @@ fn rejects_a_link_off_the_graph_origin() {
 
 #[test]
 fn a_listing_follows_its_next_link() {
-    use io_msgraph::v1::page::MsgraphPageGet;
+    use io_msgraph::v1::page::msgraph_page_get;
 
     let first = r#"{
         "value": [{ "id": "AAA", "displayName": "Inbox" }],
         "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/mailFolders?$skip=1"
     }"#;
-    let mut list = MsgraphMailFoldersList::new(&auth(), "me", &Default::default()).unwrap();
-    let (result, _) = run(&mut list, &json_response("HTTP/1.1 200 OK", first));
+    let params = Default::default();
+    let list = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let (result, _) = run(list, &json_response("HTTP/1.1 200 OK", first));
     let link = result.unwrap().response.next_link.unwrap();
 
     let last = r#"{ "value": [{ "id": "BBB", "displayName": "Archive" }], "@odata.count": 2 }"#;
-    let mut next = MsgraphPageGet::<MsgraphMailFolder>::new(&auth(), &link)
-        .unwrap()
-        .max_page_size(5);
-    let (result, written) = run(&mut next, &json_response("HTTP/1.1 200 OK", last));
+    let next = msgraph_page_get::<_, MsgraphMailFolder>(IO, auth(), &link, Some(5));
+    let (result, written) = run(next, &json_response("HTTP/1.1 200 OK", last));
     let page = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -1777,9 +1818,14 @@ fn a_listing_follows_its_next_link() {
         "http://graph.microsoft.com/v1.0/me/mailFolders?$skip=1",
         "https://other.example/v1.0/me/mailFolders?$skip=1",
     ] {
-        let refused = MsgraphPageGet::<MsgraphMailFolder>::new(&auth(), link);
+        let refusal = refused(msgraph_page_get::<_, MsgraphMailFolder>(
+            IO,
+            auth(),
+            link,
+            None,
+        ));
         assert!(
-            matches!(refused.err(), Some(MsgraphSendError::InvalidRequest(_))),
+            matches!(refusal.err(), Some(MsgraphSendError::InvalidRequest(_))),
             "{link}"
         );
     }
@@ -1790,23 +1836,25 @@ fn a_server_error_is_retryable_only_where_a_repeat_is_safe() {
     let body = r#"{ "error": { "code": "ServiceUnavailable", "message": "Try later." } }"#;
     let unavailable = json_response("HTTP/1.1 503 Service Unavailable", body);
 
-    let mut send = MsgraphMailSendMime::new(&auth(), "me", b"Subject: hi\r\n\r\nbody").unwrap();
-    let err = run(&mut send, &unavailable).0.unwrap_err();
+    let send = msgraph_mail_send_mime(IO, auth(), "me", b"Subject: hi\r\n\r\nbody");
+    let err = run(send, &unavailable).0.unwrap_err();
     assert!(!err.is_retryable(), "a mail may have left: {err}");
 
-    let mut list = MsgraphMailFoldersList::new(&auth(), "me", &Default::default()).unwrap();
-    let err = run(&mut list, &unavailable).0.unwrap_err();
+    let params = Default::default();
+    let list = msgraph_mail_folders_list(IO, auth(), "me", &params);
+    let err = run(list, &unavailable).0.unwrap_err();
     assert!(err.is_retryable(), "{err}");
 
     let throttled = json_response("HTTP/1.1 429 Too Many Requests", body);
-    let mut send = MsgraphMailSendMime::new(&auth(), "me", b"Subject: hi\r\n\r\nbody").unwrap();
-    let err = run(&mut send, &throttled).0.unwrap_err();
+    let send = msgraph_mail_send_mime(IO, auth(), "me", b"Subject: hi\r\n\r\nbody");
+    let err = run(send, &throttled).0.unwrap_err();
     assert!(
         err.is_retryable(),
         "a throttled request was not taken: {err}"
     );
 }
 
+/// A list left alone stays out of the patch, and Graph keeps it.
 #[test]
 fn a_cleared_recipient_list_reaches_the_patch() {
     let patch = MsgraphMessage {
@@ -1816,8 +1864,8 @@ fn a_cleared_recipient_list_reaches_the_patch() {
         reply_to: MsgraphField::Set(vec![]),
         ..Default::default()
     };
-    let mut coroutine = MsgraphMessageUpdate::new(&auth(), "me", "ID1", &patch).unwrap();
-    let (_, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", "{}"));
+    let coroutine = msgraph_message_update(IO, auth(), "me", "ID1", &patch);
+    let (_, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", "{}"));
 
     let request = String::from_utf8_lossy(&written);
     for list in ["toRecipients", "ccRecipients", "bccRecipients", "replyTo"] {
@@ -1827,13 +1875,12 @@ fn a_cleared_recipient_list_reaches_the_patch() {
         );
     }
 
-    // NOTE: a list left alone stays out of the patch, and Graph keeps it.
     let patch = MsgraphMessage {
         is_read: Some(true),
         ..Default::default()
     };
-    let mut coroutine = MsgraphMessageUpdate::new(&auth(), "me", "ID1", &patch).unwrap();
-    let (_, written) = run(&mut coroutine, &json_response("HTTP/1.1 200 OK", "{}"));
+    let coroutine = msgraph_message_update(IO, auth(), "me", "ID1", &patch);
+    let (_, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", "{}"));
     assert!(!String::from_utf8_lossy(&written).contains("Recipients"));
 
     let read: MsgraphMessage = serde_json::from_str(
@@ -1843,4 +1890,36 @@ fn a_cleared_recipient_list_reaches_the_patch() {
     assert_eq!(read.to_recipients.as_option().map(Vec::len), Some(1));
     assert_eq!(read.cc_recipients, MsgraphField::Set(vec![]));
     assert!(read.bcc_recipients.is_unset());
+}
+
+/// A request the layer refuses before any byte of it was sent (a scheme
+/// it does not speak, a method that is no token) is no failure of the
+/// exchange: `http_send_error` gives `None` for it, on the send error as
+/// on the client error.
+#[cfg(feature = "std")]
+#[test]
+fn http_send_error_is_none_for_a_refusal() {
+    use io_msgraph::v1::{
+        client::MsgraphClientError,
+        send::{MsgraphRequest, msgraph_send},
+    };
+    use url::Url;
+
+    let auth = HttpAuthBearer::new("token");
+    let ftp = Url::parse("ftp://graph.microsoft.com/v1.0/me").unwrap();
+    let https = Url::parse("https://graph.microsoft.com/v1.0/me").unwrap();
+
+    let requests = [
+        MsgraphRequest::get(&auth, ftp),
+        MsgraphRequest::with_method(&auth, "GE T", https, None, Vec::new()),
+    ];
+
+    for request in requests {
+        let (sent, _) = run(msgraph_send::<_, serde_json::Value>(IO, request), &[]);
+        let err = sent.unwrap_err();
+        assert!(err.http_send_error().is_none(), "{err:?}");
+
+        let err = MsgraphClientError::from(err);
+        assert!(err.http_send_error().is_none(), "{err:?}");
+    }
 }

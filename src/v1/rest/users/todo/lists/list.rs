@@ -4,19 +4,19 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use serde::Serialize;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        page::{MsgraphPage, link_url},
-        query::to_query_pairs,
-        rest::users::todo::lists::MsgraphTodoList,
-        send::{MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, user_path},
+use crate::v1::{
+    page::{MsgraphPage, link_url},
+    query::to_query_pairs,
+    rest::users::todo::lists::MsgraphTodoList,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, MsgraphUrlLog,
+        msgraph_send, user_path,
     },
 };
 
@@ -41,50 +41,42 @@ pub struct MsgraphTodoListsListParams<'a> {
 }
 
 /// Lists the Microsoft To Do task lists of the user.
-pub struct MsgraphTodoListsList {
-    send: MsgraphSend<MsgraphTodoListsListResponse>,
+pub async fn msgraph_todo_lists_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    params: &MsgraphTodoListsListParams<'_>,
+) -> Result<MsgraphSendOutput<MsgraphTodoListsListResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph to do lists listing");
+    trace!("params: {params:?}");
+
+    let user = user_path(user_id)?;
+    let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/todo/lists"))?;
+    url.query_pairs_mut().extend_pairs(to_query_pairs(params));
+
+    let request = MsgraphRequest::get(auth, url);
+
+    let out = msgraph_send(io, request).await?;
+    debug!("to do lists listed");
+    trace!("out: {out:?}");
+    Ok(out)
 }
 
-impl MsgraphTodoListsList {
-    /// Lists the user's task lists.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        params: &MsgraphTodoListsListParams,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph to do lists listing");
-        trace!("params: {params:?}");
+/// Continues a task lists listing from an `@odata.nextLink`, sent as-is.
+/// A link off the Microsoft Graph origin is refused.
+pub async fn msgraph_todo_lists_list_from_link<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    link: &str,
+) -> Result<MsgraphSendOutput<MsgraphTodoListsListResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph to do lists listing from link");
+    trace!("link: {}", MsgraphUrlLog(link));
 
-        let user = user_path(user_id)?;
-        let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/todo/lists"))?;
-        url.query_pairs_mut().extend_pairs(to_query_pairs(params));
+    let url = link_url(link)?;
+    let request = MsgraphRequest::get(auth, url);
 
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-
-    /// Continues a listing from an `@odata.nextLink`, sent as-is. A link
-    /// off the Microsoft Graph origin is refused.
-    pub fn from_link(auth: &HttpAuthBearer, link: &str) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph to do lists listing from link");
-        trace!("link: {link}");
-
-        let url = link_url(link)?;
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphTodoListsList {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphTodoListsListResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("to do lists listed");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("to do lists listed");
+    trace!("out: {out:?}");
+    Ok(out)
 }

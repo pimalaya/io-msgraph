@@ -2,11 +2,10 @@
 
 Microsoft Graph API client library for Rust
 
-This library is composed of 3 feature-gated layers:
+This library is composed of 2 feature-gated layers:
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole Microsoft Graph REST logic, usable anywhere
-- Mid-level **light client**: a standard, blocking client wrapping a stream you opened yourself
-- High-level **full client**: the light client plus TCP connections and TLS negotiations handled for you
+- Low-level **I/O-free** coroutines: no_std-compatible `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole Microsoft Graph REST logic, each request one io-http `HttpSend` that the host answers, usable anywhere
+- High-level **client**: the `MsgraphClient` and `MsgraphClientAsync` traits, every operation over one `run` method, and a standard blocking client keeping one connection per origin
 
 ## Table of contents
 
@@ -22,14 +21,13 @@ This library is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std state machines, usable from any blocking or async runtime. Without it, only the vocabulary is compiled: resource types, field selectors, query serializer, iCalendar and vCard projections.
+- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std `async fn`s asking io-http's `HttpSend`, usable from any blocking or async runtime. Without it, only the vocabulary is compiled: resource types, field selectors, query serializer, iCalendar and vCard projections.
 - **Mail**: folders, messages and attachments, raw MIME downloads, drafts and sending.
 - **Contacts, calendars and To Do**: contact folders, calendars and events, task lists and their tasks.
 - **Incremental sync**: delta queries return only what changed since the last round.
 - **Batching**: up to 20 requests in one HTTP call.
 - **iCalendar and vCard** (`ical`, `vcard` features): events and tasks as iCalendar, contacts as vCard, and back.
-- **Blocking client** wrapping any stream you opened yourself (requires `std` feature).
-- **Full client**: TLS via Rustls (`rustls-ring` default, `rustls-aws`) or Native TLS (`native-tls`).
+- **Client traits and blocking client** (requires `std` feature, enabled by default): the blocking client runs on io-http's, over pimalaya-stream. The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
 
 > [!TIP]
 > I/O Microsoft Graph is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-msgraph/latest/features).

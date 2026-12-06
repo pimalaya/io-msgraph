@@ -9,21 +9,18 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        page::{MsgraphPage, link_url},
-        rest::users::{contacts::delta::MsgraphRemoved, events::MsgraphEvent},
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    page::{MsgraphPage, link_url},
+    rest::users::{contacts::delta::MsgraphRemoved, events::MsgraphEvent},
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, MsgraphUrlLog,
+        msgraph_send, path_segment, user_path,
     },
 };
 
@@ -45,77 +42,71 @@ pub struct MsgraphEventDelta {
     pub removed: Option<MsgraphRemoved>,
 }
 
-/// I/O-free coroutine for a calendar view delta request, opening a round
-/// with [`new`](Self::new) or continuing one with
-/// [`from_link`](Self::from_link).
-pub struct MsgraphEventsDelta {
-    send: MsgraphSend<MsgraphEventsDeltaResponse>,
+/// Starts a delta round over the view of the default calendar, or of
+/// `calendar` when given, between `start` and `end`, ISO 8601
+/// date-times; [`msgraph_events_delta_from_link`] continues it.
+///
+/// `max_page_size` asks Graph for at most that many items per page
+/// (`Prefer: odata.maxpagesize={size}`, see
+/// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
+/// across pages: ask it again on every page request, the ones built
+/// from an `@odata.nextLink` included.
+pub async fn msgraph_events_delta<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    calendar: Option<&str>,
+    start: &str,
+    end: &str,
+    max_page_size: Option<u32>,
+) -> Result<MsgraphSendOutput<MsgraphEventsDeltaResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph calendar view delta");
+    trace!("calendar: {calendar:?}, start: {start}, end: {end}");
+
+    let user = user_path(user_id)?;
+    let path = match calendar {
+        Some(calendar) => format!(
+            "{user}/calendars/{}/calendarView/delta",
+            path_segment(calendar)?
+        ),
+        None => format!("{user}/calendarView/delta"),
+    };
+    let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
+    url.query_pairs_mut()
+        .append_pair("startDateTime", start)
+        .append_pair("endDateTime", end);
+
+    let request = MsgraphRequest::get(auth, url).max_page_size_opt(max_page_size);
+
+    let out = msgraph_send(io, request).await?;
+    debug!("calendar view delta received");
+    trace!("out: {out:?}");
+    Ok(out)
 }
 
-impl MsgraphEventsDelta {
-    /// Starts a delta round over the view of the default calendar, or of
-    /// `calendar` when given, between `start` and `end`, ISO 8601
-    /// date-times.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        calendar: Option<&str>,
-        start: &str,
-        end: &str,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph calendar view delta");
-        trace!("calendar: {calendar:?}, start: {start}, end: {end}");
+/// Continues a round from an `@odata.nextLink`, or starts the next
+/// round from a saved `@odata.deltaLink`, sent as-is. A link off the
+/// Microsoft Graph origin is refused.
+///
+/// `max_page_size` asks Graph for at most that many items per page
+/// (`Prefer: odata.maxpagesize={size}`, see
+/// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
+/// across pages: ask it again on every page request, the ones built
+/// from an `@odata.nextLink` included.
+pub async fn msgraph_events_delta_from_link<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    link: &str,
+    max_page_size: Option<u32>,
+) -> Result<MsgraphSendOutput<MsgraphEventsDeltaResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph calendar view delta from link");
+    trace!("link: {}", MsgraphUrlLog(link));
 
-        let user = user_path(user_id)?;
-        let path = match calendar {
-            Some(calendar) => format!(
-                "{user}/calendars/{}/calendarView/delta",
-                path_segment(calendar)?
-            ),
-            None => format!("{user}/calendarView/delta"),
-        };
-        let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-        url.query_pairs_mut()
-            .append_pair("startDateTime", start)
-            .append_pair("endDateTime", end);
+    let url = link_url(link)?;
+    let request = MsgraphRequest::get(auth, url).max_page_size_opt(max_page_size);
 
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-
-    /// Continues a round from an `@odata.nextLink`, or starts the next
-    /// round from a saved `@odata.deltaLink`, sent as-is. A link off the
-    /// Microsoft Graph origin is refused.
-    pub fn from_link(auth: &HttpAuthBearer, link: &str) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph calendar view delta from link");
-        trace!("link: {link}");
-
-        let url = link_url(link)?;
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-
-    /// Asks Graph for at most `size` items per page
-    /// (`Prefer: odata.maxpagesize={size}`), see
-    /// [`MsgraphSend::max_page_size`]. Graph keeps no memory of it
-    /// across pages: chain it on every page request, the ones built
-    /// from an `@odata.nextLink` included.
-    pub fn max_page_size(mut self, size: u32) -> Self {
-        self.send = self.send.max_page_size(size);
-        self
-    }
-}
-
-impl MsgraphCoroutine for MsgraphEventsDelta {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphEventsDeltaResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("calendar view delta received");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("calendar view delta received");
+    trace!("out: {out:?}");
+    Ok(out)
 }

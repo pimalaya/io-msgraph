@@ -4,19 +4,19 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use serde::Serialize;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        page::MsgraphPage,
-        query::to_query_pairs,
-        rest::users::calendars::MsgraphCalendar,
-        send::{MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, user_path},
+use crate::v1::{
+    page::MsgraphPage,
+    query::to_query_pairs,
+    rest::users::calendars::MsgraphCalendar,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        user_path,
     },
 };
 
@@ -41,38 +41,25 @@ pub struct MsgraphCalendarsListParams<'a> {
 }
 
 /// Lists the Microsoft Graph calendars of the user.
-pub struct MsgraphCalendarsList {
-    send: MsgraphSend<MsgraphCalendarsListResponse>,
-}
+///
+/// Lists the user's calendars.
+pub async fn msgraph_calendars_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    params: &MsgraphCalendarsListParams<'_>,
+) -> Result<MsgraphSendOutput<MsgraphCalendarsListResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph calendars listing");
+    trace!("params: {params:?}");
 
-impl MsgraphCalendarsList {
-    /// Lists the user's calendars.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        params: &MsgraphCalendarsListParams,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph calendars listing");
-        trace!("params: {params:?}");
+    let user = user_path(user_id)?;
+    let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/calendars"))?;
+    url.query_pairs_mut().extend_pairs(to_query_pairs(params));
 
-        let user = user_path(user_id)?;
-        let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/calendars"))?;
-        url.query_pairs_mut().extend_pairs(to_query_pairs(params));
+    let request = MsgraphRequest::get(auth, url);
 
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphCalendarsList {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphCalendarsListResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("calendars listed");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("calendars listed");
+    trace!("out: {out:?}");
+    Ok(out)
 }

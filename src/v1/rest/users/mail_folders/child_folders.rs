@@ -5,64 +5,48 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        query::to_query_pairs,
-        rest::users::mail_folders::list::{
-            MsgraphMailFoldersListParams, MsgraphMailFoldersListResponse,
-        },
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    query::to_query_pairs,
+    rest::users::mail_folders::list::{
+        MsgraphMailFoldersListParams, MsgraphMailFoldersListResponse,
+    },
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
 /// Lists the child folders of a Microsoft Graph mail folder.
-pub struct MsgraphMailChildFoldersList {
-    send: MsgraphSend<MsgraphMailFoldersListResponse>,
-}
+///
+/// Lists the child folders of the mail folder `id`, filtered by
+/// the OData `params`.
+pub async fn msgraph_mail_child_folders_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+    params: &MsgraphMailFoldersListParams<'_>,
+) -> Result<MsgraphSendOutput<MsgraphMailFoldersListResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph child folders listing");
+    trace!("id: {id:?}");
+    trace!("params: {params:?}");
 
-impl MsgraphMailChildFoldersList {
-    /// Lists the child folders of the mail folder `id`, filtered by
-    /// the OData `params`.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        id: &str,
-        params: &MsgraphMailFoldersListParams,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph child folders listing");
-        trace!("id: {id:?}");
-        trace!("params: {params:?}");
+    let user = user_path(user_id)?;
+    let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&format!(
+        "{user}/mailFolders/{}/childFolders",
+        path_segment(id)?
+    ))?;
+    url.query_pairs_mut().extend_pairs(to_query_pairs(params));
 
-        let user = user_path(user_id)?;
-        let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&format!(
-            "{user}/mailFolders/{}/childFolders",
-            path_segment(id)?
-        ))?;
-        url.query_pairs_mut().extend_pairs(to_query_pairs(params));
+    let request = MsgraphRequest::get(auth, url);
 
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphMailChildFoldersList {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphMailFoldersListResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("child folders listed");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("child folders listed");
+    trace!("out: {out:?}");
+    Ok(out)
 }

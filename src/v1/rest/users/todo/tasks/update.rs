@@ -5,63 +5,47 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        rest::users::todo::tasks::MsgraphTodoTask,
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    rest::users::todo::tasks::MsgraphTodoTask,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
 /// Updates a Microsoft To Do task.
-pub struct MsgraphTodoTaskUpdate {
-    send: MsgraphSend<MsgraphTodoTask>,
-}
+///
+/// Patches the task `id` of the list `list_id` with the set and null
+/// fields of `task`; linked resources and checklist items are not
+/// written this way.
+pub async fn msgraph_todo_task_update<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    list_id: &str,
+    id: &str,
+    task: &MsgraphTodoTask,
+) -> Result<MsgraphSendOutput<MsgraphTodoTask>, MsgraphSendError> {
+    debug!("prepare microsoft graph to do task update");
+    trace!("list: {list_id:?}, id: {id:?}");
+    trace!("task: {task:?}");
 
-impl MsgraphTodoTaskUpdate {
-    /// Patches the task `id` of the list `list_id` with the set and null
-    /// fields of `task`; linked resources and checklist items are not
-    /// written this way.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        list_id: &str,
-        id: &str,
-        task: &MsgraphTodoTask,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph to do task update");
-        trace!("list: {list_id:?}, id: {id:?}");
-        trace!("task: {task:?}");
+    let user = user_path(user_id)?;
+    let path = format!(
+        "{user}/todo/lists/{}/tasks/{}",
+        path_segment(list_id)?,
+        path_segment(id)?
+    );
+    let url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
+    let request = MsgraphRequest::patch_json(auth, url, task)?;
 
-        let user = user_path(user_id)?;
-        let path = format!(
-            "{user}/todo/lists/{}/tasks/{}",
-            path_segment(list_id)?,
-            path_segment(id)?
-        );
-        let url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-        let send = MsgraphSend::patch_json(auth, url, task)?;
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphTodoTaskUpdate {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphTodoTask>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("to do task updated");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("to do task updated");
+    trace!("out: {out:?}");
+    Ok(out)
 }

@@ -29,4 +29,4 @@ jobs:
           MSGRAPH_TENANT_ID: ${{ secrets.MICROSOFT_TENANT_ID }}
           MSGRAPH_CLIENT_ID: ${{ secrets.MICROSOFT_CLIENT_ID }}
           MSGRAPH_CLIENT_SECRET: ${{ secrets.MICROSOFT_CLIENT_SECRET }}
-        run: nix develop -c cargo test --features rustls-ring,ical,vcard --test msgraph -- --ignored --test-threads 1
+        run: nix develop -c cargo test --features ical,vcard --test msgraph -- --ignored --test-threads 1

@@ -726,8 +726,9 @@ impl MsgraphContact {
     /// Projects a vCard onto a create body: the full-state projection minus the
     /// explicit nulls and empty collections.
     ///
-    /// They are no-ops on a fresh resource, and the Outlook backend rejects null
-    /// complex properties on POST with an internal server error (HTTP 500).
+    /// They are no-ops on a fresh resource, and the Outlook backend rejects
+    /// null complex properties on POST with an internal server error (HTTP
+    /// 500).
     pub fn create_from_vcard(vcard: &str) -> Result<Self, MsgraphContactVcardError> {
         let mut contact = Self::from_vcard(vcard)?;
 

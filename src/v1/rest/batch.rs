@@ -3,10 +3,18 @@
 //!
 //! <https://learn.microsoft.com/en-us/graph/json-batching>
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use core::fmt;
+
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 
 use base64_codec::codec::Base64Codec;
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use serde::{
     Deserialize, Serialize,
@@ -15,19 +23,19 @@ use serde::{
 use serde_json::Value;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::send::{
-        MSGRAPH_API_BASE, MsgraphApiError, MsgraphSend, MsgraphSendError, MsgraphSendOutput,
-    },
+use crate::v1::send::{
+    MSGRAPH_API_BASE, MsgraphApiError, MsgraphRequest, MsgraphSendError, MsgraphSendOutput,
+    MsgraphUrlLog, msgraph_send,
 };
 
 /// Maximum number of requests Graph accepts in one batch.
 pub const MSGRAPH_BATCH_MAX_REQUESTS: usize = 20;
 
 /// One request of a batch.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
+///
+/// Its [`Debug`](fmt::Debug) shows the URL without its query, which may
+/// carry a paging token.
+#[derive(Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MsgraphBatchRequest {
     /// The id correlating the request with its response, unique within
@@ -49,8 +57,24 @@ pub struct MsgraphBatchRequest {
     pub depends_on: Vec<String>,
 }
 
+impl fmt::Debug for MsgraphBatchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MsgraphBatchRequest")
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("url", &MsgraphUrlLog(&self.url))
+            .field("headers", &self.headers)
+            .field("body", &self.body)
+            .field("depends_on", &self.depends_on)
+            .finish()
+    }
+}
+
 /// One response of a batch.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
+///
+/// Its [`Debug`](fmt::Debug) shows the links of a page body without their
+/// query, which carries the paging or delta token Graph issued.
+#[derive(Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct MsgraphBatchResponse {
     /// The id of the request this response answers.
     pub id: String,
@@ -64,13 +88,56 @@ pub struct MsgraphBatchResponse {
     pub body: Option<Value>,
 }
 
+impl fmt::Debug for MsgraphBatchResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MsgraphBatchResponse")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("body", &self.body.as_ref().map(MsgraphBatchBodyLog))
+            .finish()
+    }
+}
+
+/// The keys of the OData links a page body carries.
+const MSGRAPH_LINK_KEYS: [&str; 2] = ["@odata.nextLink", "@odata.deltaLink"];
+
+/// Debug view of an inner response body: the links of a page it holds
+/// shown as [`MsgraphUrlLog`] shows them, without the token in their
+/// query.
+struct MsgraphBatchBodyLog<'a>(&'a Value);
+
+impl fmt::Debug for MsgraphBatchBodyLog<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Value::Object(object) = self.0 else {
+            return fmt::Debug::fmt(self.0, f);
+        };
+
+        if !MSGRAPH_LINK_KEYS
+            .iter()
+            .any(|key| object.contains_key(*key))
+        {
+            return fmt::Debug::fmt(self.0, f);
+        }
+
+        let mut object = object.clone();
+
+        for key in MSGRAPH_LINK_KEYS {
+            if let Some(Value::String(link)) = object.get_mut(key) {
+                *link = MsgraphUrlLog(link).to_string();
+            }
+        }
+
+        fmt::Debug::fmt(&Value::Object(object), f)
+    }
+}
+
 impl MsgraphBatchResponse {
     /// Parses the body of a 2xx response into `T`, or turns any other
     /// status into [`MsgraphSendError::Api`].
     ///
     /// The error holds the headers of the response and no method, the
-    /// request being the caller's; the connection is the batch's own, so
-    /// it reads as reusable.
+    /// request being the caller's.
     pub fn parse<T: DeserializeOwned>(self) -> Result<T, MsgraphSendError> {
         let body = self.body.unwrap_or(Value::Null);
 
@@ -82,10 +149,7 @@ impl MsgraphBatchResponse {
         let headers = self.headers.iter();
         let headers = headers.map(|(name, value)| (name.as_str(), value.as_str()));
 
-        let mut err = MsgraphApiError::parse(self.status, headers, &body);
-        err.keep_alive = true;
-
-        Err(err.into())
+        Err(MsgraphApiError::parse(self.status, headers, &body).into())
     }
 
     /// Decodes the body of a 2xx response answered as a JSON string
@@ -140,52 +204,39 @@ struct Body<'a> {
 }
 
 /// Sends a Microsoft Graph batch.
-pub struct MsgraphBatch {
-    send: MsgraphSend<MsgraphBatchResponses>,
-}
+///
+/// Sends `requests`, between 1 and [`MSGRAPH_BATCH_MAX_REQUESTS`]
+/// with unique ids.
+pub async fn msgraph_batch<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    requests: &[MsgraphBatchRequest],
+) -> Result<MsgraphSendOutput<MsgraphBatchResponses>, MsgraphSendError> {
+    debug!("prepare microsoft graph batch");
+    trace!("requests: {requests:?}");
 
-impl MsgraphBatch {
-    /// Sends `requests`, between 1 and [`MSGRAPH_BATCH_MAX_REQUESTS`]
-    /// with unique ids.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        requests: &[MsgraphBatchRequest],
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph batch");
-        trace!("requests: {requests:?}");
+    if requests.is_empty() || requests.len() > MSGRAPH_BATCH_MAX_REQUESTS {
+        let err = MsgraphSendError::InvalidRequest(format!(
+            "Batch must hold between 1 and {MSGRAPH_BATCH_MAX_REQUESTS} requests"
+        ));
+        return Err(err);
+    }
 
-        if requests.is_empty() || requests.len() > MSGRAPH_BATCH_MAX_REQUESTS {
+    for (i, request) in requests.iter().enumerate() {
+        if requests[..i].iter().any(|prev| prev.id == request.id) {
             let err = MsgraphSendError::InvalidRequest(format!(
-                "Batch must hold between 1 and {MSGRAPH_BATCH_MAX_REQUESTS} requests"
+                "Batch request id `{}` is not unique",
+                request.id
             ));
             return Err(err);
         }
-
-        for (i, request) in requests.iter().enumerate() {
-            if requests[..i].iter().any(|prev| prev.id == request.id) {
-                let err = MsgraphSendError::InvalidRequest(format!(
-                    "Batch request id `{}` is not unique",
-                    request.id
-                ));
-                return Err(err);
-            }
-        }
-
-        let url = Url::parse(MSGRAPH_API_BASE)?.join("$batch")?;
-        let send = MsgraphSend::post_json(auth, url, &Body { requests })?;
-
-        Ok(Self { send })
     }
-}
 
-impl MsgraphCoroutine for MsgraphBatch {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphBatchResponses>, MsgraphSendError>;
+    let url = Url::parse(MSGRAPH_API_BASE)?.join("$batch")?;
+    let request = MsgraphRequest::post_json(auth, url, &Body { requests })?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("batch sent");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("batch sent");
+    trace!("out: {out:?}");
+    Ok(out)
 }

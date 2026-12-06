@@ -1,25 +1,31 @@
 //! Paged collections: the page every listing and every delta round
 //! answers ([`MsgraphPage`]) and the coroutine following the links it
-//! carries ([`MsgraphPageGet`]).
+//! carries ([`msgraph_page_get`]).
 //!
 //! <https://learn.microsoft.com/en-us/graph/paging>
 
+use core::fmt;
+
 use alloc::{format, string::String, vec::Vec};
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::send::{MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput},
+use crate::v1::send::{
+    MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, MsgraphUrlLog,
+    msgraph_send,
 };
 
 /// One page of a collection: its items and the OData links to what
 /// follows.
-#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+///
+/// Its [`Debug`](fmt::Debug) shows the links without their query, which
+/// carries the paging or delta token Graph issued.
+#[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct MsgraphPage<T> {
     /// The items of the page.
     #[serde(default = "Vec::new")]
@@ -44,6 +50,17 @@ pub struct MsgraphPage<T> {
     pub count: Option<u64>,
 }
 
+impl<T: fmt::Debug> fmt::Debug for MsgraphPage<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MsgraphPage")
+            .field("value", &self.value)
+            .field("next_link", &self.next_link.as_deref().map(MsgraphUrlLog))
+            .field("delta_link", &self.delta_link.as_deref().map(MsgraphUrlLog))
+            .field("count", &self.count)
+            .finish()
+    }
+}
+
 impl<T> Default for MsgraphPage<T> {
     fn default() -> Self {
         Self {
@@ -56,45 +73,34 @@ impl<T> Default for MsgraphPage<T> {
 }
 
 /// Gets the page of `T` an `@odata.nextLink` or an `@odata.deltaLink`
-/// names.
-pub struct MsgraphPageGet<T> {
-    send: MsgraphSend<MsgraphPage<T>>,
-}
+/// names, sent as it is: it already carries the query and the token
+/// Graph issued.
+///
+/// `max_page_size` asks Graph for at most that many items
+/// (`Prefer: odata.maxpagesize={size}`, see
+/// [`MsgraphRequest::max_page_size`]). A link off the origin of
+/// [`MSGRAPH_API_BASE`] is refused with
+/// [`MsgraphSendError::InvalidRequest`], nothing asked.
+pub async fn msgraph_page_get<V, T>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    link: &str,
+    max_page_size: Option<u32>,
+) -> Result<MsgraphSendOutput<MsgraphPage<T>>, MsgraphSendError>
+where
+    V: Yields<HttpSend>,
+    T: DeserializeOwned,
+{
+    debug!("get microsoft graph page");
+    trace!("link: {}", MsgraphUrlLog(link));
 
-impl<T: DeserializeOwned> MsgraphPageGet<T> {
-    /// Gets the page behind `link`, sent as it is: it already carries
-    /// the query and the token Graph issued.
-    ///
-    /// A link off the origin of [`MSGRAPH_API_BASE`] is refused with
-    /// [`MsgraphSendError::InvalidRequest`].
-    pub fn new(auth: &HttpAuthBearer, link: &str) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph page retrieval");
-        trace!("link: {link:?}");
+    let request = MsgraphRequest::get(auth, link_url(link)?).max_page_size_opt(max_page_size);
+    let out: MsgraphSendOutput<MsgraphPage<T>> = msgraph_send(io, request).await?;
 
-        let send = MsgraphSend::get(auth, link_url(link)?);
+    debug!("page received");
+    trace!("items: {}", out.response.value.len());
 
-        Ok(Self { send })
-    }
-
-    /// Asks Graph for at most `size` items per page
-    /// (`Prefer: odata.maxpagesize={size}`), see
-    /// [`MsgraphSend::max_page_size`].
-    pub fn max_page_size(mut self, size: u32) -> Self {
-        self.send = self.send.max_page_size(size);
-        self
-    }
-}
-
-impl<T: DeserializeOwned> MsgraphCoroutine for MsgraphPageGet<T> {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphPage<T>>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("page received");
-        trace!("items: {}", out.response.value.len());
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }
 
 /// Parses a link Graph issued, refused unless it stays on the origin of

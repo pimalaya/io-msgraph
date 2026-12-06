@@ -4,47 +4,35 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::send::{
-        MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphSend, MsgraphSendError, MsgraphSendOutput,
-        path_segment, user_path,
-    },
+use crate::v1::send::{
+    MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphRequest, MsgraphSendError, MsgraphSendOutput,
+    msgraph_send, path_segment, user_path,
 };
 
 /// Deletes a Microsoft Graph message.
-pub struct MsgraphMessageDelete {
-    send: MsgraphSend<MsgraphNoResponse>,
-}
+///
+/// Deletes the message `id`.
+pub async fn msgraph_message_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+) -> Result<MsgraphSendOutput<MsgraphNoResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph message deletion");
+    trace!("id: {id:?}");
 
-impl MsgraphMessageDelete {
-    /// Deletes the message `id`.
-    pub fn new(auth: &HttpAuthBearer, user_id: &str, id: &str) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph message deletion");
-        trace!("id: {id:?}");
+    let user = user_path(user_id)?;
+    let url =
+        Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/messages/{}", path_segment(id)?))?;
+    let request = MsgraphRequest::delete(auth, url);
 
-        let user = user_path(user_id)?;
-        let url = Url::parse(MSGRAPH_API_BASE)?
-            .join(&format!("{user}/messages/{}", path_segment(id)?))?;
-        let send = MsgraphSend::delete(auth, url);
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphMessageDelete {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphNoResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("message deleted");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("message deleted");
+    trace!("out: {out:?}");
+    Ok(out)
 }

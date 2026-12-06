@@ -4,50 +4,37 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        rest::users::todo::lists::MsgraphTodoList,
-        send::{MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, user_path},
+use crate::v1::{
+    rest::users::todo::lists::MsgraphTodoList,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        user_path,
     },
 };
 
 /// Creates a Microsoft To Do task list.
-pub struct MsgraphTodoListCreate {
-    send: MsgraphSend<MsgraphTodoList>,
-}
+///
+/// Creates the task list.
+pub async fn msgraph_todo_list_create<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    list: &MsgraphTodoList,
+) -> Result<MsgraphSendOutput<MsgraphTodoList>, MsgraphSendError> {
+    debug!("prepare microsoft graph to do list creation");
+    trace!("list: {list:?}");
 
-impl MsgraphTodoListCreate {
-    /// Creates the task list.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        list: &MsgraphTodoList,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph to do list creation");
-        trace!("list: {list:?}");
+    let user = user_path(user_id)?;
+    let url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/todo/lists"))?;
+    let request = MsgraphRequest::post_json(auth, url, list)?;
 
-        let user = user_path(user_id)?;
-        let url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/todo/lists"))?;
-        let send = MsgraphSend::post_json(auth, url, list)?;
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphTodoListCreate {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphTodoList>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("to do list created");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("to do list created");
+    trace!("out: {out:?}");
+    Ok(out)
 }

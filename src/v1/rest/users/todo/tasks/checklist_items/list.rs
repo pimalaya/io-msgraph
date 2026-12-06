@@ -5,20 +5,17 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        page::MsgraphPage,
-        rest::users::todo::tasks::checklist_items::MsgraphChecklistItem,
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    page::MsgraphPage,
+    rest::users::todo::tasks::checklist_items::MsgraphChecklistItem,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
@@ -26,43 +23,30 @@ use crate::{
 pub type MsgraphChecklistItemsListResponse = MsgraphPage<MsgraphChecklistItem>;
 
 /// Lists the checklist items of a Microsoft To Do task.
-pub struct MsgraphChecklistItemsList {
-    send: MsgraphSend<MsgraphChecklistItemsListResponse>,
-}
+///
+/// Lists the checklist items of the task `task_id` of the list
+/// `list_id`.
+pub async fn msgraph_checklist_items_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    list_id: &str,
+    task_id: &str,
+) -> Result<MsgraphSendOutput<MsgraphChecklistItemsListResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph checklist items listing");
+    trace!("list: {list_id:?}, task: {task_id:?}");
 
-impl MsgraphChecklistItemsList {
-    /// Lists the checklist items of the task `task_id` of the list
-    /// `list_id`.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        list_id: &str,
-        task_id: &str,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph checklist items listing");
-        trace!("list: {list_id:?}, task: {task_id:?}");
+    let user = user_path(user_id)?;
+    let path = format!(
+        "{user}/todo/lists/{}/tasks/{}/checklistItems",
+        path_segment(list_id)?,
+        path_segment(task_id)?
+    );
+    let url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
+    let request = MsgraphRequest::get(auth, url);
 
-        let user = user_path(user_id)?;
-        let path = format!(
-            "{user}/todo/lists/{}/tasks/{}/checklistItems",
-            path_segment(list_id)?,
-            path_segment(task_id)?
-        );
-        let url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphChecklistItemsList {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphChecklistItemsListResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("checklist items listed");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("checklist items listed");
+    trace!("out: {out:?}");
+    Ok(out)
 }
