@@ -1,3 +1,5 @@
+//! # Layer host
+//!
 //! Shared test helpers: a coroutine run inside io-http's layer over a
 //! network host feeding a canned response, a run checking that nothing
 //! is asked, and HTTP response builders.

@@ -1,3 +1,5 @@
+//! # User get
+//!
 //! Get a Microsoft Graph user (`GET /me`, `GET /users/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/user-get>

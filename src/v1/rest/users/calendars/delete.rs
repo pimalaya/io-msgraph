@@ -1,3 +1,5 @@
+//! # Calendar delete
+//!
 //! Delete a Microsoft Graph calendar (`DELETE /me/calendars/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/calendar-delete>

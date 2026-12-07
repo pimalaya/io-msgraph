@@ -1,3 +1,5 @@
+//! # Event delete
+//!
 //! Delete a Microsoft Graph event (`DELETE /me/events/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/event-delete>

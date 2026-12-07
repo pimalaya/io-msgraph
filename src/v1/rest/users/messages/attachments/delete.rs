@@ -1,3 +1,5 @@
+//! # Attachment delete
+//!
 //! Delete a Microsoft Graph attachment
 //! (`DELETE /me/messages/{id}/attachments/{aid}`).
 //!

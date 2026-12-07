@@ -1,3 +1,5 @@
+//! # Calendar create
+//!
 //! Create a Microsoft Graph calendar (`POST /me/calendars`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/user-post-calendars>

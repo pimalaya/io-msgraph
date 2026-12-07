@@ -1,3 +1,5 @@
+//! # JSON batching
+//!
 //! Combine several Microsoft Graph requests into one HTTP call (`POST
 //! /$batch`).
 //!
@@ -33,6 +35,9 @@ use crate::v1::send::{
 
 /// Maximum number of requests Graph accepts in one batch.
 pub const MSGRAPH_BATCH_MAX_REQUESTS: usize = 20;
+
+/// The keys of the OData links a page body carries.
+const MSGRAPH_LINK_KEYS: [&str; 2] = ["@odata.nextLink", "@odata.deltaLink"];
 
 /// One request of a batch.
 ///
@@ -122,50 +127,6 @@ pub struct MsgraphBatchResponse {
     pub body: Option<Value>,
 }
 
-impl fmt::Debug for MsgraphBatchResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MsgraphBatchResponse")
-            .field("id", &self.id)
-            .field("status", &self.status)
-            .field("headers", &MsgraphBatchHeadersLog(&self.headers))
-            .field("body", &self.body.as_ref().map(MsgraphBatchBodyLog))
-            .finish()
-    }
-}
-
-/// The keys of the OData links a page body carries.
-const MSGRAPH_LINK_KEYS: [&str; 2] = ["@odata.nextLink", "@odata.deltaLink"];
-
-/// Debug view of an inner response body: the links of a page it holds
-/// shown as [`HttpUrlLog`] shows them, without the token in their
-/// query.
-struct MsgraphBatchBodyLog<'a>(&'a Value);
-
-impl fmt::Debug for MsgraphBatchBodyLog<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Value::Object(object) = self.0 else {
-            return fmt::Debug::fmt(self.0, f);
-        };
-
-        if !MSGRAPH_LINK_KEYS
-            .iter()
-            .any(|key| object.contains_key(*key))
-        {
-            return fmt::Debug::fmt(self.0, f);
-        }
-
-        let mut object = object.clone();
-
-        for key in MSGRAPH_LINK_KEYS {
-            if let Some(Value::String(link)) = object.get_mut(key) {
-                *link = HttpUrlLog(link).to_string();
-            }
-        }
-
-        fmt::Debug::fmt(&Value::Object(object), f)
-    }
-}
-
 impl MsgraphBatchResponse {
     /// Parses the body of a 2xx response into `T`, or turns any other
     /// status into [`MsgraphSendError::Api`].
@@ -221,6 +182,47 @@ impl MsgraphBatchResponse {
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
             .and_then(|(_, value)| value.trim().parse().ok())
+    }
+}
+
+impl fmt::Debug for MsgraphBatchResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MsgraphBatchResponse")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .field("headers", &MsgraphBatchHeadersLog(&self.headers))
+            .field("body", &self.body.as_ref().map(MsgraphBatchBodyLog))
+            .finish()
+    }
+}
+
+/// Debug view of an inner response body: the links of a page it holds
+/// shown as [`HttpUrlLog`] shows them, without the token in their
+/// query.
+struct MsgraphBatchBodyLog<'a>(&'a Value);
+
+impl fmt::Debug for MsgraphBatchBodyLog<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Value::Object(object) = self.0 else {
+            return fmt::Debug::fmt(self.0, f);
+        };
+
+        if !MSGRAPH_LINK_KEYS
+            .iter()
+            .any(|key| object.contains_key(*key))
+        {
+            return fmt::Debug::fmt(self.0, f);
+        }
+
+        let mut object = object.clone();
+
+        for key in MSGRAPH_LINK_KEYS {
+            if let Some(Value::String(link)) = object.get_mut(key) {
+                *link = HttpUrlLog(link).to_string();
+            }
+        }
+
+        fmt::Debug::fmt(&Value::Object(object), f)
     }
 }
 

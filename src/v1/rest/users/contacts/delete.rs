@@ -1,3 +1,5 @@
+//! # Contact delete
+//!
 //! Delete a Microsoft Graph contact (`DELETE /me/contacts/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/contact-delete>

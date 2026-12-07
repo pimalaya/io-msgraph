@@ -1,3 +1,5 @@
+//! # Mail folder get
+//!
 //! Get a Microsoft Graph mail folder (`GET /me/mailFolders/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/mailfolder-get>

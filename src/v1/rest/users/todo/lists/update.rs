@@ -1,3 +1,5 @@
+//! # To Do list update
+//!
 //! Update a Microsoft To Do task list (`PATCH /me/todo/lists/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/todotasklist-update>

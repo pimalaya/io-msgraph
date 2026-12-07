@@ -1,3 +1,5 @@
+//! # Calendar list
+//!
 //! List Microsoft Graph calendars (`GET /me/calendars`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/user-list-calendars>

@@ -1,3 +1,5 @@
+//! # Contact get
+//!
 //! Get a Microsoft Graph contact (`GET /me/contacts/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/contact-get>

@@ -1,3 +1,5 @@
+//! # Checklist item list
+//!
 //! List the checklist items of a Microsoft To Do task
 //! (`GET /me/todo/lists/{id}/tasks/{id}/checklistItems`).
 //!

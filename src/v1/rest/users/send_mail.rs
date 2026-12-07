@@ -1,3 +1,5 @@
+//! # Mail send
+//!
 //! Send a Microsoft Graph message (`POST /me/sendMail`) in JSON or MIME
 //! format; the message is saved to Sent Items.
 //!

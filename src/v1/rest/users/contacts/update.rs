@@ -1,3 +1,5 @@
+//! # Contact update
+//!
 //! Update a Microsoft Graph contact (`PATCH /me/contacts/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/contact-update>

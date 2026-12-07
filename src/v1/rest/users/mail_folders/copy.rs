@@ -1,3 +1,5 @@
+//! # Mail folder copy
+//!
 //! Copy a Microsoft Graph mail folder to another folder
 //! (`POST /me/mailFolders/{id}/copy`); returns the new copy.
 //!

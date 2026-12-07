@@ -1,3 +1,5 @@
+//! # Message update
+//!
 //! Update a Microsoft Graph message (`PATCH /me/messages/{id}`); used to
 //! change `isRead`, the follow-up flag, categories, etc.
 //!

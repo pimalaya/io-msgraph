@@ -1,3 +1,5 @@
+//! # To Do tasks
+//!
 //! Microsoft To Do tasks (`users.todo.lists.tasks`): list, get, create,
 //! update, delete and delta, plus the checklist items of a task.
 //!

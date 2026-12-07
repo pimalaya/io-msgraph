@@ -1,3 +1,5 @@
+//! # Logs
+//!
 //! What the coroutines log: never the credential, nor the query of a link
 //! Graph issued, which carries its paging or delta token.
 
@@ -5,7 +7,6 @@ mod common;
 
 use std::sync::Mutex;
 
-use common::{IO, json_response, run};
 use io_msgraph::v1::{
     page::msgraph_page_get,
     rest::{
@@ -16,8 +17,15 @@ use io_msgraph::v1::{
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use secrecy::SecretString;
 
+use crate::common::{IO, json_response, run};
+
 /// Every record logged, rendered.
 static RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+static CAPTURE: Capture = Capture;
+
+/// The private content every body below carries, never to be logged.
+const PRIVATE: &str = "PRIVATE-CONTENT-7f3a";
 
 struct Capture;
 
@@ -33,8 +41,6 @@ impl Log for Capture {
 
     fn flush(&self) {}
 }
-
-static CAPTURE: Capture = Capture;
 
 #[test]
 fn no_record_holds_the_token_or_a_link_query() {
@@ -121,9 +127,6 @@ fn no_record_holds_the_token_of_a_link_graph_answered() {
         }
     }
 }
-
-/// The private content every body below carries, never to be logged.
-const PRIVATE: &str = "PRIVATE-CONTENT-7f3a";
 
 /// No coroutine logs the body it sends: a mail, a message, an event, a
 /// contact, a to do task and list, a calendar, a mail and a contact

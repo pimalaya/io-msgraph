@@ -1,3 +1,5 @@
+//! # Mail folder child folders
+//!
 //! List the child folders of a Microsoft Graph mail folder
 //! (`GET /me/mailFolders/{id}/childFolders`).
 //!

@@ -1,3 +1,5 @@
+//! # Message delta
+//!
 //! Track changes to Microsoft Graph messages
 //! (`GET /me/messages/delta` or
 //! `GET /me/mailFolders/{id}/messages/delta`).

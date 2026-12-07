@@ -1,3 +1,5 @@
+//! # Message get raw
+//!
 //! Get the raw MIME content of a Microsoft Graph message
 //! (`GET /me/messages/{id}/$value`).
 //!

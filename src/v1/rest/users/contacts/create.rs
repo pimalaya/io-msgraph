@@ -1,3 +1,5 @@
+//! # Contact create
+//!
 //! Create a Microsoft Graph contact (`POST /me/contacts` or
 //! `POST /me/contactFolders/{id}/contacts`).
 //!

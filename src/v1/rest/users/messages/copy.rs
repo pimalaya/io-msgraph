@@ -1,3 +1,5 @@
+//! # Message copy
+//!
 //! Copy a Microsoft Graph message to a folder
 //! (`POST /me/messages/{id}/copy`); returns the new copy.
 //!

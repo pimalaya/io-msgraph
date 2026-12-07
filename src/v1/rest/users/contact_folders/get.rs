@@ -1,3 +1,5 @@
+//! # Contact folder get
+//!
 //! Get a Microsoft Graph contact folder
 //! (`GET /me/contactFolders/{id}`).
 //!

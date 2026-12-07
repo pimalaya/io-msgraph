@@ -1,3 +1,5 @@
+//! # Event create
+//!
 //! Create a Microsoft Graph event (`POST /me/events` or
 //! `POST /me/calendars/{id}/events`).
 //!

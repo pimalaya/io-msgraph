@@ -1,3 +1,5 @@
+//! # Message delete
+//!
 //! Delete a Microsoft Graph message (`DELETE /me/messages/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/message-delete>

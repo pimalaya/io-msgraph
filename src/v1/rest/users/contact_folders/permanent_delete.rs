@@ -1,3 +1,5 @@
+//! # Contact folder permanent delete
+//!
 //! Permanently delete a Microsoft Graph contact folder
 //! (`POST /me/contactFolders/{id}/permanentDelete`).
 //!

@@ -1,3 +1,5 @@
+//! # Event calendar view
+//!
 //! List the Microsoft Graph calendar view (`GET /me/calendarView` or
 //! `GET /me/calendars/{id}/calendarView`).
 //!

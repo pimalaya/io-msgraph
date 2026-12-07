@@ -1,3 +1,5 @@
+//! # Event instance list
+//!
 //! List the instances of a Microsoft Graph series
 //! (`GET /me/events/{id}/instances`).
 //!

@@ -1,3 +1,5 @@
+//! # Contact folder update
+//!
 //! Update a Microsoft Graph contact folder
 //! (`PATCH /me/contactFolders/{id}`); used to rename a folder via its
 //! `displayName`.

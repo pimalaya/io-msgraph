@@ -1,11 +1,12 @@
-//! A scripted host for unit tests, of the shape every HTTP crate of the
-//! family shares: each HTTP request the coroutine asks is answered with
-//! the next canned reply, of the same kind, and kept for the test to look
-//! at.
+//! # Scripted host
+//!
+//! Runs a coroutine with no network, of the shape every HTTP crate of the
+//! family shares: each HTTP request it asks is answered with the next canned
+//! reply, of the same kind, and kept for the test to look at.
+
+#![allow(dead_code)]
 
 use core::{future::Future, pin::pin};
-
-use alloc::{format, string::String, vec::Vec};
 
 use io_free::{
     buffer::ReadBufferNone,
@@ -17,7 +18,7 @@ use io_http::{
 };
 
 /// What a scripted run gave.
-pub(crate) struct Run<T> {
+pub struct Run<T> {
     /// The output of the coroutine.
     pub output: T,
     /// The requests the coroutine asked, in order.
@@ -51,7 +52,7 @@ impl<T> Run<T> {
 /// what the coroutine proposed, as io-http's layer answers it, the reply
 /// left for the next request: a test scripts a host's decision with a
 /// `RedirectDecide` reply only when it decides otherwise.
-pub(crate) fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>) -> Run<F::Output> {
+pub fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>) -> Run<F::Output> {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
     let mut replies = replies.into_iter().peekable();
@@ -95,28 +96,28 @@ pub(crate) fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>)
 }
 
 /// A reply to `HttpSend`: a response of `status` carrying `body`.
-pub(crate) fn send(status: u16, body: &[u8]) -> HttpOutput<'static> {
+pub fn send(status: u16, body: &[u8]) -> HttpOutput<'static> {
     HttpOutput::Send(Ok(response(status, &[], body)))
 }
 
 /// A reply to `HttpSend`: a 200 carrying `body`.
-pub(crate) fn ok(body: &[u8]) -> HttpOutput<'static> {
+pub fn ok(body: &[u8]) -> HttpOutput<'static> {
     send(200, body)
 }
 
 /// A reply to `HttpSend`: a response of `status` carrying `headers` and no
 /// body.
-pub(crate) fn send_with(status: u16, headers: &[(&str, &str)]) -> HttpOutput<'static> {
+pub fn send_with(status: u16, headers: &[(&str, &str)]) -> HttpOutput<'static> {
     HttpOutput::Send(Ok(response(status, headers, b"")))
 }
 
 /// A reply to `HttpSend`: the host failed it.
-pub(crate) fn fail(err: HttpSendError) -> HttpOutput<'static> {
+pub fn fail(err: HttpSendError) -> HttpOutput<'static> {
     HttpOutput::Send(Err(err))
 }
 
 /// A response of `status` carrying `headers` and `body`.
-pub(crate) fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
+pub fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
     HttpResponse {
         status: HttpStatusCode(status),
         version: "HTTP/1.1".into(),
@@ -129,7 +130,7 @@ pub(crate) fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Ht
 }
 
 /// The wire bytes of `request`, as HTTP/1.1 writes them.
-pub(crate) fn wire(request: &HttpRequest) -> String {
+pub fn wire(request: &HttpRequest) -> String {
     let bytes = request.to_http_11_vec().expect("serialisable request");
     String::from_utf8(bytes).expect("UTF-8 request")
 }

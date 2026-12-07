@@ -1,3 +1,5 @@
+//! # Calendar permanent delete
+//!
 //! Permanently delete a Microsoft Graph calendar
 //! (`POST /me/calendars/{id}/permanentDelete`).
 //!

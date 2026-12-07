@@ -1,3 +1,5 @@
+//! # Attachment get raw
+//!
 //! Get the raw content of a Microsoft Graph attachment
 //! (`GET /me/messages/{id}/attachments/{aid}/$value`).
 //!

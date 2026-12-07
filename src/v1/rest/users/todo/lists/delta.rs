@@ -1,3 +1,5 @@
+//! # To Do list delta
+//!
 //! Track changes to Microsoft To Do task lists
 //! (`GET /me/todo/lists/delta`).
 //!
@@ -11,8 +13,7 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
-use io_http::rfc3986::redact::HttpUrlLog;
+use io_http::{coroutine::HttpSend, rfc3986::redact::HttpUrlLog};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};

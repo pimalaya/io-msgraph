@@ -1,3 +1,5 @@
+//! # Contact folder delete
+//!
 //! Delete a Microsoft Graph contact folder
 //! (`DELETE /me/contactFolders/{id}`).
 //!

@@ -1,3 +1,5 @@
+//! # Message list
+//!
 //! List Microsoft Graph messages (`GET /me/messages` or
 //! `GET /me/mailFolders/{id}/messages`).
 //!
@@ -92,16 +94,4 @@ pub async fn msgraph_message_list<V: Yields<HttpSend>>(
     debug!("messages listed");
     trace!("out: {out:?}");
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::v1::rest::users::messages::list::MsgraphMessageListResponse;
-
-    #[test]
-    fn a_counted_page_carries_its_count() {
-        let body = r#"{"@odata.count":3,"value":[]}"#;
-        let page: MsgraphMessageListResponse = serde_json::from_str(body).unwrap();
-        assert_eq!(page.count, Some(3));
-    }
 }

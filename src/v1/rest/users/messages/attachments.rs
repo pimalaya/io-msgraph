@@ -1,3 +1,5 @@
+//! # Attachments
+//!
 //! Microsoft Graph message attachments
 //! (`users.messages.attachments`): create, list, get raw content,
 //! delete.

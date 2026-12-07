@@ -1,3 +1,5 @@
+//! # Mail folder list
+//!
 //! List the Microsoft Graph mail folders (`GET /me/mailFolders`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/user-list-mailfolders>

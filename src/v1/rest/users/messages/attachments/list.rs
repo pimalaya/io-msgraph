@@ -1,3 +1,5 @@
+//! # Attachment list
+//!
 //! List a Microsoft Graph message's attachments
 //! (`GET /me/messages/{id}/attachments`).
 //!

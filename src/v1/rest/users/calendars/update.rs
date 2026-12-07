@@ -1,3 +1,5 @@
+//! # Calendar update
+//!
 //! Update a Microsoft Graph calendar (`PATCH /me/calendars/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/calendar-update>

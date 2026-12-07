@@ -25,14 +25,29 @@ ical = ["dep:ical-rs", "dep:jiff"]
 vcard = ["dep:vcard-rs"]
 
 [[test]]
+name = "client"
+path = "tests/client.rs"
+required-features = ["client"]
+
+[[test]]
 name = "common"
 path = "tests/common.rs"
 required-features = ["client"]
 
 [[test]]
+name = "contacts_vcard"
+path = "tests/contacts_vcard.rs"
+required-features = ["vcard"]
+
+[[test]]
 name = "coroutines"
 path = "tests/coroutines.rs"
 required-features = ["client"]
+
+[[test]]
+name = "events_ical"
+path = "tests/events_ical.rs"
+required-features = ["ical"]
 
 [[test]]
 name = "logs"
@@ -43,6 +58,16 @@ required-features = ["client"]
 name = "msgraph"
 path = "tests/msgraph.rs"
 required-features = ["std"]
+
+[[test]]
+name = "resources"
+path = "tests/resources.rs"
+required-features = ["client"]
+
+[[test]]
+name = "todo_ical"
+path = "tests/todo_ical.rs"
+required-features = ["ical"]
 
 [dev-dependencies]
 env_logger = "0.11"

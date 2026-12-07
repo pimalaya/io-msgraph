@@ -1,3 +1,5 @@
+//! # Microsoft To Do
+//!
 //! Microsoft To Do (`users.todo`): the task lists of the user and their
 //! tasks.
 //!

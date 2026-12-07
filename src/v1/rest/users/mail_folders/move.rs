@@ -1,3 +1,5 @@
+//! # Mail folder move
+//!
 //! Move a Microsoft Graph mail folder to another folder
 //! (`POST /me/mailFolders/{id}/move`); returns the moved folder.
 //!

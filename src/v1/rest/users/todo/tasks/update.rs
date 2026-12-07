@@ -1,3 +1,5 @@
+//! # To Do task update
+//!
 //! Update a Microsoft To Do task
 //! (`PATCH /me/todo/lists/{id}/tasks/{id}`).
 //!

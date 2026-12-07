@@ -1,3 +1,5 @@
+//! # Event update
+//!
 //! Update a Microsoft Graph event (`PATCH /me/events/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/event-update>

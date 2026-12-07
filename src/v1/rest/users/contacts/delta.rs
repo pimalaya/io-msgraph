@@ -1,3 +1,5 @@
+//! # Contact delta
+//!
 //! Track changes to Microsoft Graph contacts (`GET /me/contacts/delta`
 //! or `GET /me/contactFolders/{id}/contacts/delta`).
 //!
@@ -12,8 +14,7 @@
 use alloc::{format, string::String};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
-use io_http::rfc3986::redact::HttpUrlLog;
+use io_http::{coroutine::HttpSend, rfc3986::redact::HttpUrlLog};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};

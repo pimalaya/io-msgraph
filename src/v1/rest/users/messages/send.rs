@@ -1,3 +1,5 @@
+//! # Message send
+//!
 //! Send a Microsoft Graph draft message
 //! (`POST /me/messages/{id}/send`); the draft is moved to Sent Items.
 //!

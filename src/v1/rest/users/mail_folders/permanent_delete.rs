@@ -1,3 +1,5 @@
+//! # Mail folder permanent delete
+//!
 //! Permanently delete a Microsoft Graph mail folder
 //! (`POST /me/mailFolders/{id}/permanentDelete`).
 //!

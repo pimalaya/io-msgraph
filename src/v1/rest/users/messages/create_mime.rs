@@ -1,3 +1,5 @@
+//! # Message create from MIME
+//!
 //! Create a Microsoft Graph message from raw MIME (`POST /me/messages`
 //! or `POST /me/mailFolders/{folder}/messages`); the MIME is
 //! base64-encoded and posted as `text/plain`, as Graph requires, and the

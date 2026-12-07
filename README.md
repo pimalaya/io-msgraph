@@ -27,7 +27,7 @@ This library is composed of 2 feature-gated layers:
 - **Incremental sync**: delta queries return only what changed since the last round.
 - **Batching**: up to 20 requests in one HTTP call.
 - **iCalendar and vCard** (`ical`, `vcard` features): events and tasks as iCalendar, contacts as vCard, and back.
-- **Client traits** (requires `client` feature, no std): `MsgraphClient` and `MsgraphClientAsync`, every operation over one `run` a host of your own implements. **Blocking client** (requires `std` feature, enabled by default): it runs on io-http's, over pimalaya-stream. The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
+- **Client traits** (requires `client` feature, no std): `MsgraphClient` and `MsgraphClientAsync`, every operation over one `run` a host of your own implements. **Client options and blocking client** (require `std` feature, enabled by default): the blocking client runs on io-http's, over pimalaya-stream. The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
 
 > [!TIP]
 > I/O Microsoft Graph is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-msgraph/latest/features).

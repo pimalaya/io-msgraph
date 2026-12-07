@@ -1,3 +1,5 @@
+//! # Message get
+//!
 //! Get a Microsoft Graph message (`GET /me/messages/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/message-get>

@@ -1,3 +1,5 @@
+//! # Event list
+//!
 //! List Microsoft Graph events (`GET /me/events` or
 //! `GET /me/calendars/{id}/events`).
 //!

@@ -1,3 +1,5 @@
+//! # Pages
+//!
 //! Paged collections: the page every listing and every delta round
 //! answers ([`MsgraphPage`]) and the coroutine following the links it
 //! carries ([`msgraph_page_get`]).
@@ -9,12 +11,10 @@ use core::fmt;
 use alloc::{format, string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
-use io_http::rfc3986::redact::HttpUrlLog;
+use io_http::{coroutine::HttpSend, rfc3986::redact::HttpUrlLog};
 use log::{debug, trace};
 use secrecy::SecretString;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 
 use crate::v1::send::{
@@ -117,29 +117,4 @@ pub(crate) fn link_url(link: &str) -> Result<Url, MsgraphSendError> {
     }
 
     Ok(url)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::String;
-
-    use crate::v1::page::MsgraphPage;
-
-    #[test]
-    fn a_page_leaves_out_the_links_and_the_count_it_does_not_hold() {
-        let page = MsgraphPage::<String> {
-            value: [String::from("a")].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            serde_json::to_string(&page).unwrap(),
-            r#"{"value":["a"],"@odata.nextLink":null}"#
-        );
-
-        let read: MsgraphPage<String> =
-            serde_json::from_str(r#"{ "@odata.deltaLink": "d", "@odata.count": 3 }"#).unwrap();
-        assert!(read.value.is_empty());
-        assert_eq!(read.delta_link.as_deref(), Some("d"));
-        assert_eq!(read.count, Some(3));
-    }
 }

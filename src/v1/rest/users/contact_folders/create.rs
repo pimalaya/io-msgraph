@@ -1,3 +1,5 @@
+//! # Contact folder create
+//!
 //! Create a Microsoft Graph contact folder
 //! (`POST /me/contactFolders`).
 //!

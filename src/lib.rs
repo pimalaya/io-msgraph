@@ -33,9 +33,9 @@
 //! `MsgraphClient` and `MsgraphClientAsync` traits, every operation a
 //! default method over one `run`, with io-free, io-http, base64-codec,
 //! log, secrecy and url. The `std` feature, on by default, adds
-//! `MsgraphClientStd`, a blocking client over io-http's, keeping one
-//! connection per origin. The crate picks no TLS provider: the
-//! application enables one on pimalaya-stream.
+//! `MsgraphClientOptions` and `MsgraphClientStd`, a blocking client over
+//! io-http's, keeping one connection per origin. The crate picks no TLS
+//! provider: the application enables one on pimalaya-stream.
 //!
 //! ## Everything lives under v1
 //!
@@ -197,6 +197,4 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(all(test, feature = "client"))]
-mod script;
 pub mod v1;

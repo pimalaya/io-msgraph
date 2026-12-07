@@ -1,3 +1,5 @@
+//! # To Do task delete
+//!
 //! Delete a Microsoft To Do task
 //! (`DELETE /me/todo/lists/{id}/tasks/{id}`).
 //!

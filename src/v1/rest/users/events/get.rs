@@ -1,3 +1,5 @@
+//! # Event get
+//!
 //! Get a Microsoft Graph event (`GET /me/events/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/event-get>

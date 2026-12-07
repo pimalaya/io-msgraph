@@ -1,3 +1,5 @@
+//! # Event delta
+//!
 //! Microsoft Graph calendar view delta (`GET /me/calendarView/delta` or
 //! `GET /me/calendars/{id}/calendarView/delta`).
 //!
@@ -10,8 +12,7 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
-use io_http::rfc3986::redact::HttpUrlLog;
+use io_http::{coroutine::HttpSend, rfc3986::redact::HttpUrlLog};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};

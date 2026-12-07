@@ -1,13 +1,23 @@
-//! In-memory coroutine tests: each coroutine runs against a scripted
-//! HTTP response (no network), checking the request it writes and the
-//! value it returns.
+//! # Coroutines
+//!
+//! In-memory coroutine tests: each coroutine runs against a scripted HTTP
+//! response (no network), checking the request it writes and the value it
+//! returns.
 
 mod common;
+mod scripted;
+
+use core::error::Error;
 
 use std::{sync::LazyLock, time::Duration};
 
-use common::{IO, empty_response, http_response, json_response, refused, run, text_response};
-use io_http::rfc3986::query::http_query_serialize;
+use io_free::net::NetError;
+use io_http::{
+    coroutine::{HttpSendError, HttpYield},
+    rfc3986::query::{HttpQuerySerializeError, http_query_serialize},
+    rfc9110::{request::HttpRequestError, send::HTTP_DEFAULT_MAX_BODY_LEN},
+    rfc9112::send::Http11SendError,
+};
 use io_msgraph::v1::{
     field::MsgraphField,
     rest::batch::{MsgraphBatchRequest, MsgraphBatchResponses, msgraph_batch},
@@ -52,9 +62,20 @@ use io_msgraph::v1::{
         },
         send_mail::msgraph_mail_send_mime,
     },
-    send::{MsgraphSendError, parse_api_error},
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, msgraph_send, msgraph_send_bytes,
+        parse_api_error, path_segment, user_path,
+    },
 };
 use secrecy::SecretString;
+use serde::Serialize;
+use serde_json::Value;
+use url::Url;
+
+use crate::{
+    common::{IO, empty_response, http_response, json_response, refused, run, text_response},
+    scripted::{fail, ok, script, send_with},
+};
 
 /// The credential every request carries, living as long as the
 /// coroutines borrowing it.
@@ -1904,7 +1925,7 @@ fn a_cleared_recipient_list_reaches_the_patch() {
 #[test]
 fn http_send_error_is_none_for_a_refusal() {
     use io_msgraph::v1::{
-        client::MsgraphClientError,
+        client::error::MsgraphClientError,
         send::{MsgraphRequest, msgraph_send},
     };
     use url::Url;
@@ -1926,4 +1947,158 @@ fn http_send_error_is_none_for_a_refusal() {
         let err = MsgraphClientError::from(err);
         assert!(err.http_send_error().is_none(), "{err:?}");
     }
+}
+
+fn request() -> MsgraphRequest {
+    let url = Url::parse("https://graph.microsoft.com/v1.0/me").unwrap();
+    MsgraphRequest::get(&SecretString::from("Bearer t"), url)
+}
+
+#[test]
+fn a_path_segment_keeps_a_graph_id_and_encodes_separators() {
+    let id = "AAMkAGI2T-_x=";
+    assert_eq!(path_segment(id).unwrap(), id);
+    assert_eq!(path_segment("A/B?c#d e%").unwrap(), "A%2FB%3Fc%23d%20e%25");
+    assert_eq!(path_segment("Envoyés").unwrap(), "Envoy%C3%A9s");
+    assert_eq!(
+        user_path("a b@example.org").unwrap(),
+        "users/a%20b@example.org"
+    );
+    assert_eq!(user_path("me").unwrap(), "me");
+}
+
+#[test]
+fn a_path_segment_refuses_what_url_resolution_drops() {
+    for raw in ["", ".", "..", ".\t.", "a\nb"] {
+        let err = path_segment(raw).unwrap_err();
+        assert!(matches!(err, MsgraphSendError::InvalidRequest(_)));
+
+        let err = user_path(raw).unwrap_err();
+        assert!(matches!(err, MsgraphSendError::InvalidRequest(_)));
+    }
+}
+
+/// The URL is built as a listing builds it: no request goes out
+/// without its parameters, and the cause is said once.
+#[test]
+fn a_parameter_the_serializer_refuses_fails_the_call() {
+    #[derive(Serialize)]
+    struct Nested {
+        top: u32,
+    }
+
+    #[derive(Serialize)]
+    struct Params {
+        #[serde(rename = "$top")]
+        top: Option<u32>,
+        nested: Nested,
+    }
+
+    let build = |params: &Params| -> Result<Url, MsgraphSendError> {
+        let mut url = Url::parse(MSGRAPH_API_BASE)?.join("me/mailFolders")?;
+        url.query_pairs_mut()
+            .extend_pairs(http_query_serialize(params)?);
+
+        Ok(url)
+    };
+
+    let params = Params {
+        top: Some(10),
+        nested: Nested { top: 1 },
+    };
+    let err = build(&params).unwrap_err();
+    let cause = HttpQuerySerializeError::UnsupportedShape;
+
+    assert!(
+        matches!(err, MsgraphSendError::InvalidRequest(_)),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!("Invalid Microsoft Graph request: {cause}")
+    );
+    assert!(err.source().is_none());
+}
+
+#[test]
+fn a_request_asks_one_send_with_the_default_bounds() {
+    let run = script(msgraph_send::<_, Value>(IO, request()), vec![ok(b"{}")]);
+    run.output.as_ref().unwrap();
+
+    let [HttpYield::Send(ask)] = &run.asked[..] else {
+        panic!("expected one send");
+    };
+    assert_eq!(ask.max_body_len, HTTP_DEFAULT_MAX_BODY_LEN);
+    assert_eq!(ask.profile, Default::default());
+    assert_eq!(ask.request.method, "GET");
+
+    let wire = run.wire();
+    assert!(wire.starts_with("GET /v1.0/me HTTP/1.1\r\n"), "{wire}");
+    assert!(wire.contains("host: graph.microsoft.com\r\n"), "{wire}");
+    assert!(wire.contains("Authorization: Bearer t\r\n"), "{wire}");
+    assert!(wire.contains("Accept: application/json\r\n"), "{wire}");
+}
+
+#[test]
+fn a_redirect_fails_with_its_url_kept_out_of_the_message() {
+    let location = "https://alice:hunter2@other.example.com/v1.0/me?token=s3cr3t";
+    let reply = send_with(302, &[("Location", location)]);
+    let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
+
+    let err = run.output.unwrap_err();
+
+    for shown in [err.to_string(), format!("{err:?}")] {
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("https://[REDACTED]@other.example.com/v1.0/me?token=[REDACTED]"));
+    }
+
+    assert!(matches!(
+        err,
+        MsgraphSendError::UnexpectedRedirect(url) if url.as_str() == location
+    ));
+}
+
+#[test]
+fn a_redirect_without_a_location_reads_as_an_api_error() {
+    let reply = send_with(302, &[]);
+    let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
+    assert_eq!(run.output.unwrap_err().status(), Some(302));
+}
+
+#[test]
+fn a_host_failure_is_a_send_error() {
+    let reply = fail(HttpSendError::Net(NetError::Interrupted));
+    let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
+
+    let err = run.output.unwrap_err();
+    assert!(matches!(
+        err.http_send_error(),
+        Some(HttpSendError::Net(NetError::Interrupted))
+    ));
+}
+
+#[test]
+fn a_request_the_host_cannot_serialise_is_invalid() {
+    let err = HttpRequestError::InvalidHeaderValue("Authorization".into());
+    let reply = fail(HttpSendError::Send(Http11SendError::InvalidRequest(err)));
+    let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
+    assert!(matches!(
+        run.output.unwrap_err(),
+        MsgraphSendError::InvalidRequest(_)
+    ));
+}
+
+#[test]
+fn a_raw_body_is_bounded_by_its_caller() {
+    let request = MsgraphRequest::get_bytes(&SecretString::from("Bearer t"), request().request.url);
+    let run = script(msgraph_send_bytes(IO, request, 7), vec![ok(b"raw")]);
+    assert_eq!(run.output.as_ref().unwrap().response, b"raw");
+
+    let [HttpYield::Send(ask)] = &run.asked[..] else {
+        panic!("expected one send");
+    };
+    assert_eq!(ask.max_body_len, 7);
+    let accept = ask.request.headers.iter().any(|(name, _)| name == "Accept");
+    assert!(!accept);
 }

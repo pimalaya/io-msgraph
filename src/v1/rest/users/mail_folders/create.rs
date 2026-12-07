@@ -1,3 +1,5 @@
+//! # Mail folder create
+//!
 //! Create a Microsoft Graph mail folder (`POST /me/mailFolders`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/user-post-mailfolders>

@@ -1,3 +1,5 @@
+//! # To Do list get
+//!
 //! Get a Microsoft To Do task list (`GET /me/todo/lists/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/todotasklist-get>

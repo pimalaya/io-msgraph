@@ -1,3 +1,5 @@
+//! # To Do task list
+//!
 //! List the tasks of a Microsoft To Do list
 //! (`GET /me/todo/lists/{id}/tasks`).
 //!

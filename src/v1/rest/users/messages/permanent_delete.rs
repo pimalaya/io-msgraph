@@ -1,3 +1,5 @@
+//! # Message permanent delete
+//!
 //! Permanently delete a Microsoft Graph message
 //! (`POST /me/messages/{id}/permanentDelete`).
 //!

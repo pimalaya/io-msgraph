@@ -1,3 +1,5 @@
+//! # Live tests
+//!
 //! Live tests against Microsoft Graph: mail, contacts, calendars and To Do.
 //!
 //! Graph only accepts an OAuth 2.0 Bearer token. A token minted by hand
@@ -40,6 +42,7 @@
 #![cfg(feature = "std")]
 
 use core::fmt::Debug;
+
 use std::{
     env,
     panic::{self, AssertUnwindSafe},
@@ -52,7 +55,10 @@ use io_http::{
     rfc9110::request::HttpRequest,
 };
 use io_msgraph::v1::{
-    client::{MsgraphClient, MsgraphClientError, MsgraphClientStd, MsgraphClientStdOptions},
+    client::{
+        MsgraphClient, connect::MsgraphClientOptions, error::MsgraphClientError,
+        std::MsgraphClientStd,
+    },
     field::MsgraphField,
     rest::{
         batch::MsgraphBatchRequest,
@@ -2308,7 +2314,7 @@ fn connect() -> MsgraphClientStd {
     env_logger::try_init().ok();
 
     let (token, default_user) = token();
-    let options = MsgraphClientStdOptions {
+    let options = MsgraphClientOptions {
         user_id: env::var("MSGRAPH_USER_ID").unwrap_or_else(|_| String::from(default_user)),
         ..Default::default()
     };

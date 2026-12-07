@@ -1,3 +1,5 @@
+//! # Message move
+//!
 //! Move a Microsoft Graph message to a folder
 //! (`POST /me/messages/{id}/move`); creates a copy in the destination
 //! and returns it with a new id.

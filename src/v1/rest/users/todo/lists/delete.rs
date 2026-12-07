@@ -1,3 +1,5 @@
+//! # To Do list delete
+//!
 //! Delete a Microsoft To Do task list (`DELETE /me/todo/lists/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/todotasklist-delete>

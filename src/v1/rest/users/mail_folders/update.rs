@@ -1,3 +1,5 @@
+//! # Mail folder update
+//!
 //! Update a Microsoft Graph mail folder (`PATCH /me/mailFolders/{id}`);
 //! used to rename a folder via its `displayName`.
 //!

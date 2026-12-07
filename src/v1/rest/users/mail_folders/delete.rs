@@ -1,3 +1,5 @@
+//! # Mail folder delete
+//!
 //! Delete a Microsoft Graph mail folder (`DELETE /me/mailFolders/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/mailfolder-delete>

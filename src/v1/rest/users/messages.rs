@@ -1,3 +1,5 @@
+//! # Messages
+//!
 //! Microsoft Graph messages (`users.messages`): list, delta, get (JSON
 //! and raw MIME), create draft (JSON and raw MIME), update, delete,
 //! move, copy, send and the nested attachments collection.
@@ -234,26 +236,4 @@ where
     T: Deserialize<'de>,
 {
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use crate::v1::{field::MsgraphField, rest::users::messages::MsgraphMessage};
-
-    #[test]
-    fn an_update_can_clear_the_categories() {
-        let clear = MsgraphMessage {
-            categories: MsgraphField::Set(Vec::new()),
-            ..Default::default()
-        };
-        let keep = MsgraphMessage::default();
-
-        assert_eq!(
-            serde_json::to_string(&clear).unwrap(),
-            r#"{"categories":[]}"#
-        );
-        assert_eq!(serde_json::to_string(&keep).unwrap(), "{}");
-    }
 }

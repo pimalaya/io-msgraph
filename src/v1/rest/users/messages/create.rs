@@ -1,3 +1,5 @@
+//! # Message create
+//!
 //! Create a Microsoft Graph draft message (`POST /me/messages` or
 //! `POST /me/mailFolders/{id}/messages`).
 //!

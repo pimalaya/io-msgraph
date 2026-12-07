@@ -1,3 +1,5 @@
+//! # Attachment create
+//!
 //! Add a file attachment to a Microsoft Graph message
 //! (`POST /me/messages/{id}/attachments`); returns the created
 //! attachment.

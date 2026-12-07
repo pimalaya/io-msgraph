@@ -1,3 +1,5 @@
+//! # Microsoft Graph exchange
+//!
 //! The exchange every Microsoft Graph coroutine runs: [`msgraph_send`]
 //! sends one authorized request with one io-http `HttpSend` and parses
 //! the JSON response, or Graph's error envelope on failure;
@@ -44,57 +46,6 @@ use url::Url;
 /// Base URL of the Microsoft Graph API, version 1.0.
 pub const MSGRAPH_API_BASE: &str = "https://graph.microsoft.com/v1.0/";
 
-/// Base path segment addressing a mailbox owner: `me` as-is, any
-/// other value as `users/{id}`.
-///
-/// Graph accepts an explicit user id or principal name under `users/`
-/// but rejects `users/me`; only the bare `me` shortcut addresses the
-/// authenticated user. An id [`path_segment`] refuses is refused here too.
-pub fn user_path(user_id: &str) -> Result<String, MsgraphSendError> {
-    if user_id == "me" {
-        return Ok(String::from("me"));
-    }
-
-    Ok(format!("users/{}", path_segment(user_id)?))
-}
-
-/// Percent-encodes `raw` as one URL path segment, such as a folder or
-/// message id.
-///
-/// The segment is encoded by [`http_url_build`], so a `/`, `?`, `#` or
-/// `%` stays inside it rather than naming another resource. An empty, `.`
-/// or `..` segment is refused, as is one holding a tab or a line break:
-/// URL resolution would drop it, climb a level or strip those bytes.
-pub fn path_segment(raw: &str) -> Result<String, MsgraphSendError> {
-    let url = match http_url_build(MSGRAPH_API_BASE, [raw]) {
-        Ok(url) => url,
-        Err(HttpUrlBuildError::InvalidBaseUrl(err, _)) => return Err(err.into()),
-        Err(HttpUrlBuildError::InvalidSegment(_)) => {
-            let reason = format!("{raw:?} is not a valid path segment");
-            return Err(MsgraphSendError::InvalidRequest(reason));
-        }
-    };
-
-    let (_, segment) = url.path().rsplit_once('/').unwrap_or_default();
-
-    Ok(segment.into())
-}
-
-/// Marker for endpoints that return an empty body (DELETE, sendMail,
-/// send draft); deserialises from anything, including nothing.
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
-pub struct MsgraphNoResponse;
-
-impl<'de> Deserialize<'de> for MsgraphNoResponse {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
-        Ok(Self)
-    }
-}
-
 /// Error returned by [`msgraph_send`], [`msgraph_send_bytes`] and every
 /// coroutine built on them.
 ///
@@ -126,6 +77,56 @@ pub enum MsgraphSendError {
     /// The server answered a redirect to this URL; redirects are never
     /// followed.
     UnexpectedRedirect(Url),
+}
+
+impl MsgraphSendError {
+    /// The API error of a non-2xx answer, `None` for every other
+    /// variant.
+    pub fn api(&self) -> Option<&MsgraphApiError> {
+        match self {
+            Self::Api(err) => Some(err.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// The HTTP exchange failure: the connection could not be opened
+    /// ([`HttpSendError::Connect`]), failed once the exchange started
+    /// ([`HttpSendError::Net`]), or the response could not be read
+    /// ([`HttpSendError::Send`]).
+    ///
+    /// `None` for every other variant, and for a request refused before
+    /// any byte of it was sent ([`HttpSendError::is_refused`]), which
+    /// fails the same way when sent again: io-http's
+    /// [`http_send_error`] over the source chain.
+    pub fn http_send_error(&self) -> Option<&HttpSendError> {
+        http_send_error(self)
+    }
+
+    /// The HTTP status of an [`Api`](Self::Api) error, `None` for
+    /// every other variant.
+    pub fn status(&self) -> Option<u16> {
+        self.api().map(|err| err.status)
+    }
+
+    /// How long the server asked to wait before a retry
+    /// ([`MsgraphApiError::retry_after`]).
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.api().and_then(|err| err.retry_after)
+    }
+
+    /// Whether Graph throttled the request
+    /// ([`MsgraphApiError::is_throttled`]).
+    pub fn is_throttled(&self) -> bool {
+        self.api().is_some_and(MsgraphApiError::is_throttled)
+    }
+
+    /// Whether the request is worth sending again as it is
+    /// ([`MsgraphApiError::is_retryable`]): a throttled one whatever its
+    /// method, a transient 5xx on a safe method only, since a 5xx may come
+    /// after the request was applied.
+    pub fn is_retryable(&self) -> bool {
+        self.api().is_some_and(MsgraphApiError::is_retryable)
+    }
 }
 
 impl fmt::Display for MsgraphSendError {
@@ -204,56 +205,6 @@ impl From<url::ParseError> for MsgraphSendError {
 impl From<HttpQuerySerializeError> for MsgraphSendError {
     fn from(err: HttpQuerySerializeError) -> Self {
         Self::InvalidRequest(err.to_string())
-    }
-}
-
-impl MsgraphSendError {
-    /// The API error of a non-2xx answer, `None` for every other
-    /// variant.
-    pub fn api(&self) -> Option<&MsgraphApiError> {
-        match self {
-            Self::Api(err) => Some(err.as_ref()),
-            _ => None,
-        }
-    }
-
-    /// The HTTP exchange failure: the connection could not be opened
-    /// ([`HttpSendError::Connect`]), failed once the exchange started
-    /// ([`HttpSendError::Net`]), or the response could not be read
-    /// ([`HttpSendError::Send`]).
-    ///
-    /// `None` for every other variant, and for a request refused before
-    /// any byte of it was sent ([`HttpSendError::is_refused`]), which
-    /// fails the same way when sent again: io-http's
-    /// [`http_send_error`] over the source chain.
-    pub fn http_send_error(&self) -> Option<&HttpSendError> {
-        http_send_error(self)
-    }
-
-    /// The HTTP status of an [`Api`](Self::Api) error, `None` for
-    /// every other variant.
-    pub fn status(&self) -> Option<u16> {
-        self.api().map(|err| err.status)
-    }
-
-    /// How long the server asked to wait before a retry
-    /// ([`MsgraphApiError::retry_after`]).
-    pub fn retry_after(&self) -> Option<Duration> {
-        self.api().and_then(|err| err.retry_after)
-    }
-
-    /// Whether Graph throttled the request
-    /// ([`MsgraphApiError::is_throttled`]).
-    pub fn is_throttled(&self) -> bool {
-        self.api().is_some_and(MsgraphApiError::is_throttled)
-    }
-
-    /// Whether the request is worth sending again as it is
-    /// ([`MsgraphApiError::is_retryable`]): a throttled one whatever its
-    /// method, a transient 5xx on a safe method only, since a 5xx may come
-    /// after the request was applied.
-    pub fn is_retryable(&self) -> bool {
-        self.api().is_some_and(MsgraphApiError::is_retryable)
     }
 }
 
@@ -374,6 +325,40 @@ impl fmt::Display for MsgraphApiError {
 }
 
 impl Error for MsgraphApiError {}
+
+#[derive(Debug, Deserialize)]
+struct InnerError {
+    #[serde(rename = "request-id")]
+    request_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorBody {
+    code: Option<String>,
+    message: Option<String>,
+    #[serde(rename = "innerError", alias = "innererror")]
+    inner_error: Option<InnerError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorEnvelope {
+    error: ErrorBody,
+}
+
+/// Marker for endpoints that return an empty body (DELETE, sendMail,
+/// send draft); deserialises from anything, including nothing.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct MsgraphNoResponse;
+
+impl<'de> Deserialize<'de> for MsgraphNoResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Self)
+    }
+}
 
 /// Terminal value of every coroutine: the parsed response and its
 /// headers.
@@ -575,23 +560,40 @@ async fn msgraph_exchange<V: Yields<HttpSend>>(
     Ok(response)
 }
 
-#[derive(Debug, Deserialize)]
-struct ErrorEnvelope {
-    error: ErrorBody,
+/// Base path segment addressing a mailbox owner: `me` as-is, any
+/// other value as `users/{id}`.
+///
+/// Graph accepts an explicit user id or principal name under `users/`
+/// but rejects `users/me`; only the bare `me` shortcut addresses the
+/// authenticated user. An id [`path_segment`] refuses is refused here too.
+pub fn user_path(user_id: &str) -> Result<String, MsgraphSendError> {
+    if user_id == "me" {
+        return Ok(String::from("me"));
+    }
+
+    Ok(format!("users/{}", path_segment(user_id)?))
 }
 
-#[derive(Debug, Deserialize)]
-struct ErrorBody {
-    code: Option<String>,
-    message: Option<String>,
-    #[serde(rename = "innerError", alias = "innererror")]
-    inner_error: Option<InnerError>,
-}
+/// Percent-encodes `raw` as one URL path segment, such as a folder or
+/// message id.
+///
+/// The segment is encoded by [`http_url_build`], so a `/`, `?`, `#` or
+/// `%` stays inside it rather than naming another resource. An empty, `.`
+/// or `..` segment is refused, as is one holding a tab or a line break:
+/// URL resolution would drop it, climb a level or strip those bytes.
+pub fn path_segment(raw: &str) -> Result<String, MsgraphSendError> {
+    let url = match http_url_build(MSGRAPH_API_BASE, [raw]) {
+        Ok(url) => url,
+        Err(HttpUrlBuildError::InvalidBaseUrl(err, _)) => return Err(err.into()),
+        Err(HttpUrlBuildError::InvalidSegment(_)) => {
+            let reason = format!("{raw:?} is not a valid path segment");
+            return Err(MsgraphSendError::InvalidRequest(reason));
+        }
+    };
 
-#[derive(Debug, Deserialize)]
-struct InnerError {
-    #[serde(rename = "request-id")]
-    request_id: Option<String>,
+    let (_, segment) = url.path().rsplit_once('/').unwrap_or_default();
+
+    Ok(segment.into())
 }
 
 /// Parse a Microsoft Graph error envelope into its
@@ -625,191 +627,5 @@ pub fn parse_api_error(http_status: u16, body: &[u8]) -> (u16, String, String) {
         )
     } else {
         (http_status, String::from("unknown"), message)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use core::error::Error;
-
-    use alloc::{format, string::ToString, vec};
-
-    use io_free::{io::Io, net::NetError};
-    use io_http::{
-        coroutine::{Http, HttpSendError, HttpYield},
-        rfc3986::query::{HttpQuerySerializeError, http_query_serialize},
-        rfc9110::{request::HttpRequestError, send::HTTP_DEFAULT_MAX_BODY_LEN},
-        rfc9112::send::Http11SendError,
-    };
-    use secrecy::SecretString;
-    use serde::Serialize;
-    use serde_json::Value;
-    use url::Url;
-
-    use crate::{
-        script::*,
-        v1::send::{
-            MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, msgraph_send, msgraph_send_bytes,
-            path_segment, user_path,
-        },
-    };
-
-    const IO: Io<Http> = Io::new();
-
-    fn request() -> MsgraphRequest {
-        let url = Url::parse("https://graph.microsoft.com/v1.0/me").unwrap();
-        MsgraphRequest::get(&SecretString::from("Bearer t"), url)
-    }
-
-    #[test]
-    fn a_path_segment_keeps_a_graph_id_and_encodes_separators() {
-        let id = "AAMkAGI2T-_x=";
-        assert_eq!(path_segment(id).unwrap(), id);
-        assert_eq!(path_segment("A/B?c#d e%").unwrap(), "A%2FB%3Fc%23d%20e%25");
-        assert_eq!(path_segment("Envoyés").unwrap(), "Envoy%C3%A9s");
-        assert_eq!(
-            user_path("a b@example.org").unwrap(),
-            "users/a%20b@example.org"
-        );
-        assert_eq!(user_path("me").unwrap(), "me");
-    }
-
-    #[test]
-    fn a_path_segment_refuses_what_url_resolution_drops() {
-        for raw in ["", ".", "..", ".\t.", "a\nb"] {
-            let err = path_segment(raw).unwrap_err();
-            assert!(matches!(err, MsgraphSendError::InvalidRequest(_)));
-
-            let err = user_path(raw).unwrap_err();
-            assert!(matches!(err, MsgraphSendError::InvalidRequest(_)));
-        }
-    }
-
-    /// The URL is built as a listing builds it: no request goes out
-    /// without its parameters, and the cause is said once.
-    #[test]
-    fn a_parameter_the_serializer_refuses_fails_the_call() {
-        #[derive(Serialize)]
-        struct Nested {
-            top: u32,
-        }
-
-        #[derive(Serialize)]
-        struct Params {
-            #[serde(rename = "$top")]
-            top: Option<u32>,
-            nested: Nested,
-        }
-
-        let build = |params: &Params| -> Result<Url, MsgraphSendError> {
-            let mut url = Url::parse(MSGRAPH_API_BASE)?.join("me/mailFolders")?;
-            url.query_pairs_mut()
-                .extend_pairs(http_query_serialize(params)?);
-
-            Ok(url)
-        };
-
-        let params = Params {
-            top: Some(10),
-            nested: Nested { top: 1 },
-        };
-        let err = build(&params).unwrap_err();
-        let cause = HttpQuerySerializeError::UnsupportedShape;
-
-        assert!(
-            matches!(err, MsgraphSendError::InvalidRequest(_)),
-            "{err:?}"
-        );
-        assert_eq!(
-            err.to_string(),
-            format!("Invalid Microsoft Graph request: {cause}")
-        );
-        assert!(err.source().is_none());
-    }
-
-    #[test]
-    fn a_request_asks_one_send_with_the_default_bounds() {
-        let run = script(msgraph_send::<_, Value>(IO, request()), vec![ok(b"{}")]);
-        run.output.as_ref().unwrap();
-
-        let [HttpYield::Send(ask)] = &run.asked[..] else {
-            panic!("expected one send");
-        };
-        assert_eq!(ask.max_body_len, HTTP_DEFAULT_MAX_BODY_LEN);
-        assert_eq!(ask.profile, Default::default());
-        assert_eq!(ask.request.method, "GET");
-
-        let wire = run.wire();
-        assert!(wire.starts_with("GET /v1.0/me HTTP/1.1\r\n"), "{wire}");
-        assert!(wire.contains("host: graph.microsoft.com\r\n"), "{wire}");
-        assert!(wire.contains("Authorization: Bearer t\r\n"), "{wire}");
-        assert!(wire.contains("Accept: application/json\r\n"), "{wire}");
-    }
-
-    #[test]
-    fn a_redirect_fails_with_its_url_kept_out_of_the_message() {
-        let location = "https://alice:hunter2@other.example.com/v1.0/me?token=s3cr3t";
-        let reply = send_with(302, &[("Location", location)]);
-        let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
-
-        let err = run.output.unwrap_err();
-
-        for shown in [err.to_string(), format!("{err:?}")] {
-            assert!(!shown.contains("hunter2"), "{shown}");
-            assert!(!shown.contains("s3cr3t"), "{shown}");
-            assert!(
-                shown.contains("https://[REDACTED]@other.example.com/v1.0/me?token=[REDACTED]")
-            );
-        }
-
-        assert!(matches!(
-            err,
-            MsgraphSendError::UnexpectedRedirect(url) if url.as_str() == location
-        ));
-    }
-
-    #[test]
-    fn a_redirect_without_a_location_reads_as_an_api_error() {
-        let reply = send_with(302, &[]);
-        let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
-        assert_eq!(run.output.unwrap_err().status(), Some(302));
-    }
-
-    #[test]
-    fn a_host_failure_is_a_send_error() {
-        let reply = fail(HttpSendError::Net(NetError::Interrupted));
-        let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
-
-        let err = run.output.unwrap_err();
-        assert!(matches!(
-            err.http_send_error(),
-            Some(HttpSendError::Net(NetError::Interrupted))
-        ));
-    }
-
-    #[test]
-    fn a_request_the_host_cannot_serialise_is_invalid() {
-        let err = HttpRequestError::InvalidHeaderValue("Authorization".into());
-        let reply = fail(HttpSendError::Send(Http11SendError::InvalidRequest(err)));
-        let run = script(msgraph_send::<_, Value>(IO, request()), vec![reply]);
-        assert!(matches!(
-            run.output.unwrap_err(),
-            MsgraphSendError::InvalidRequest(_)
-        ));
-    }
-
-    #[test]
-    fn a_raw_body_is_bounded_by_its_caller() {
-        let request =
-            MsgraphRequest::get_bytes(&SecretString::from("Bearer t"), request().request.url);
-        let run = script(msgraph_send_bytes(IO, request, 7), vec![ok(b"raw")]);
-        assert_eq!(run.output.as_ref().unwrap().response, b"raw");
-
-        let [HttpYield::Send(ask)] = &run.asked[..] else {
-            panic!("expected one send");
-        };
-        assert_eq!(ask.max_body_len, 7);
-        let accept = ask.request.headers.iter().any(|(name, _)| name == "Accept");
-        assert!(!accept);
     }
 }
