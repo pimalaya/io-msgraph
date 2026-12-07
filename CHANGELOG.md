@@ -32,10 +32,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Removed
 
 - **BREAKING**: Removed `MsgraphClientError::send_error`: match `MsgraphClientError::Send(err)` instead. `MsgraphSendError::api` stays.
+- **BREAKING**: Removed the `v1::query` module for io-http's `rfc3986::query`, the family's one query serializer: `to_query_pairs` is `http_query_serialize`, which returns a `Result`, and `MsgraphQueryError` is `HttpQuerySerializeError`. `client` enables `io-http/serde`, and the serializer no longer builds without `client`. No request changes on the wire.
 
 ### Fixed
 
 - Fixed `MsgraphClientStd` offering no protocol through ALPN by default: it copied the empty `tls.rustls.alpn` of the default options into its layer. It offers `http/1.1`, as io-http's `HttpClientStd` does; a non-empty `tls.rustls.alpn` still replaces it.
+- Stopped a listing going out without its query parameters when they cannot be flattened into pairs: the thirteen coroutines taking a params struct fail with `MsgraphSendError::InvalidRequest`, which `HttpQuerySerializeError` converts into, and ask nothing. No params struct of the crate can hold such a value today.
 - Fixed `cargo build --no-default-features --all-targets`: each integration test declares the feature it needs.
 - Stopped logging request bodies: the trace of `msgraph_mail_send`, of the message, event, contact, To Do task and list, calendar, mail folder and contact folder creations and updates printed the whole body they send, `msgraph_attachment_create` the attachment's name and content type, and `msgraph_batch` each call with its headers and body. A coroutine now traces what identifies its request (the ids, the destination folder, the length of an attachment's content), `msgraph_send` the length of the body, and the `Debug` of `MsgraphBatchRequest`, which `msgraph_batch` traces, shows its body as a byte count and redacts the values of its credential headers. A response body is still traced (`out: ...`).
 

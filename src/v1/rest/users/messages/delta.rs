@@ -21,8 +21,10 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
-use io_http::rfc3986::redact::HttpUrlLog;
+use io_http::{
+    coroutine::HttpSend,
+    rfc3986::{query::http_query_serialize, redact::HttpUrlLog},
+};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -30,7 +32,6 @@ use url::Url;
 
 use crate::v1::{
     page::{MsgraphPage, link_url},
-    query::to_query_pairs,
     rest::users::{contacts::delta::MsgraphRemoved, messages::MsgraphMessage},
     send::{
         MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
@@ -131,7 +132,8 @@ pub async fn msgraph_message_delta_with_params<V: Yields<HttpSend>>(
         None => format!("{user}/messages/delta"),
     };
     let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-    url.query_pairs_mut().extend_pairs(to_query_pairs(params));
+    url.query_pairs_mut()
+        .extend_pairs(http_query_serialize(params)?);
 
     let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(params.max_page_size);
 

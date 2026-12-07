@@ -7,7 +7,7 @@
 use std::{future::Future, pin::pin};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBuffers},
+    buffer::{HostBuffers, ReadBufferNone, ReadBuffers},
     io::Io,
     net::{Handle, Net, NetOutput, NetYield},
     pump::{Pump, PumpState},
@@ -77,7 +77,7 @@ pub fn run<F: Future>(coroutine: F, response: &[u8]) -> (F::Output, Vec<u8>) {
 /// Runs `coroutine`, which must complete without asking anything.
 pub fn refused<F: Future>(coroutine: F) -> F::Output {
     let coroutine = pin!(coroutine);
-    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
 
     match pump.resume() {
         PumpState::Complete(output) => output,

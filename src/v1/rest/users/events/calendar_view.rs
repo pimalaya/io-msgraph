@@ -9,13 +9,12 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_serialize};
 use log::{debug, trace};
 use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
-    query::to_query_pairs,
     rest::users::events::list::{MsgraphEventListParams, MsgraphEventListResponse},
     send::{
         MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
@@ -48,7 +47,7 @@ pub async fn msgraph_calendar_view<V: Yields<HttpSend>>(
     url.query_pairs_mut()
         .append_pair("startDateTime", start)
         .append_pair("endDateTime", end)
-        .extend_pairs(to_query_pairs(params));
+        .extend_pairs(http_query_serialize(params)?);
 
     let request = MsgraphRequest::get(http_auth, url);
 

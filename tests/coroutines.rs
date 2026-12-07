@@ -7,9 +7,9 @@ mod common;
 use std::{sync::LazyLock, time::Duration};
 
 use common::{IO, empty_response, http_response, json_response, refused, run, text_response};
+use io_http::rfc3986::query::http_query_serialize;
 use io_msgraph::v1::{
     field::MsgraphField,
-    query::to_query_pairs,
     rest::batch::{MsgraphBatchRequest, MsgraphBatchResponses, msgraph_batch},
     rest::users::{
         contact_folders::{
@@ -1250,7 +1250,7 @@ fn query_pairs_rename_to_odata_options() {
         ..Default::default()
     };
 
-    let pairs = to_query_pairs(&params);
+    let pairs = http_query_serialize(&params).unwrap();
     assert!(pairs.contains(&(String::from("$top"), String::from("10"))));
     assert!(pairs.contains(&(String::from("includeHiddenFolders"), String::from("true"))));
     assert_eq!(pairs.len(), 2);

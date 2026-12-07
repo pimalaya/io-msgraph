@@ -26,6 +26,7 @@ use io_http::{
     coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send, http_send_error},
     rfc3986::{
         path::{HttpUrlBuildError, http_url_build},
+        query::HttpQuerySerializeError,
         redact::HttpUrlLog,
     },
     rfc9110::{
@@ -197,6 +198,12 @@ impl From<MsgraphApiError> for MsgraphSendError {
 impl From<url::ParseError> for MsgraphSendError {
     fn from(err: url::ParseError) -> Self {
         Self::ParseUrl(err)
+    }
+}
+
+impl From<HttpQuerySerializeError> for MsgraphSendError {
+    fn from(err: HttpQuerySerializeError) -> Self {
+        Self::InvalidRequest(err.to_string())
     }
 }
 
@@ -623,23 +630,27 @@ pub fn parse_api_error(http_status: u16, body: &[u8]) -> (u16, String, String) {
 
 #[cfg(test)]
 mod tests {
+    use core::error::Error;
+
     use alloc::{format, string::ToString, vec};
 
     use io_free::{io::Io, net::NetError};
     use io_http::{
         coroutine::{Http, HttpSendError, HttpYield},
+        rfc3986::query::{HttpQuerySerializeError, http_query_serialize},
         rfc9110::{request::HttpRequestError, send::HTTP_DEFAULT_MAX_BODY_LEN},
         rfc9112::send::Http11SendError,
     };
     use secrecy::SecretString;
+    use serde::Serialize;
     use serde_json::Value;
     use url::Url;
 
     use crate::{
         script::*,
         v1::send::{
-            MsgraphRequest, MsgraphSendError, msgraph_send, msgraph_send_bytes, path_segment,
-            user_path,
+            MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, msgraph_send, msgraph_send_bytes,
+            path_segment, user_path,
         },
     };
 
@@ -672,6 +683,48 @@ mod tests {
             let err = user_path(raw).unwrap_err();
             assert!(matches!(err, MsgraphSendError::InvalidRequest(_)));
         }
+    }
+
+    /// The URL is built as a listing builds it: no request goes out
+    /// without its parameters, and the cause is said once.
+    #[test]
+    fn a_parameter_the_serializer_refuses_fails_the_call() {
+        #[derive(Serialize)]
+        struct Nested {
+            top: u32,
+        }
+
+        #[derive(Serialize)]
+        struct Params {
+            #[serde(rename = "$top")]
+            top: Option<u32>,
+            nested: Nested,
+        }
+
+        let build = |params: &Params| -> Result<Url, MsgraphSendError> {
+            let mut url = Url::parse(MSGRAPH_API_BASE)?.join("me/mailFolders")?;
+            url.query_pairs_mut()
+                .extend_pairs(http_query_serialize(params)?);
+
+            Ok(url)
+        };
+
+        let params = Params {
+            top: Some(10),
+            nested: Nested { top: 1 },
+        };
+        let err = build(&params).unwrap_err();
+        let cause = HttpQuerySerializeError::UnsupportedShape;
+
+        assert!(
+            matches!(err, MsgraphSendError::InvalidRequest(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("Invalid Microsoft Graph request: {cause}")
+        );
+        assert!(err.source().is_none());
     }
 
     #[test]

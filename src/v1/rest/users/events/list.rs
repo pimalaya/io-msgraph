@@ -10,8 +10,10 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
-use io_http::rfc3986::redact::HttpUrlLog;
+use io_http::{
+    coroutine::HttpSend,
+    rfc3986::{query::http_query_serialize, redact::HttpUrlLog},
+};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::Serialize;
@@ -19,7 +21,6 @@ use url::Url;
 
 use crate::v1::{
     page::{MsgraphPage, link_url},
-    query::to_query_pairs,
     rest::users::events::MsgraphEvent,
     send::{
         MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
@@ -81,7 +82,8 @@ pub async fn msgraph_event_list<V: Yields<HttpSend>>(
         None => format!("{user}/events"),
     };
     let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-    url.query_pairs_mut().extend_pairs(to_query_pairs(params));
+    url.query_pairs_mut()
+        .extend_pairs(http_query_serialize(params)?);
 
     let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 

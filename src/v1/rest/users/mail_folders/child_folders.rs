@@ -6,13 +6,12 @@
 use alloc::format;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_serialize};
 use log::{debug, trace};
 use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
-    query::to_query_pairs,
     rest::users::mail_folders::list::{MsgraphMailFolderListParams, MsgraphMailFolderListResponse},
     send::{
         MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
@@ -40,7 +39,8 @@ pub async fn msgraph_mail_child_folder_list<V: Yields<HttpSend>>(
         "{user}/mailFolders/{}/childFolders",
         path_segment(id)?
     ))?;
-    url.query_pairs_mut().extend_pairs(to_query_pairs(params));
+    url.query_pairs_mut()
+        .extend_pairs(http_query_serialize(params)?);
 
     let request = MsgraphRequest::get(http_auth, url);
 

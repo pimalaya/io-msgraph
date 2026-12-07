@@ -21,7 +21,7 @@ This library is composed of 2 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std `async fn`s asking io-http's `HttpSend`, usable from any blocking or async runtime. Without it, only the vocabulary is compiled: resource types, field selectors, query serializer, iCalendar and vCard projections.
+- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std `async fn`s asking io-http's `HttpSend`, usable from any blocking or async runtime. Without it, only the vocabulary is compiled: resource types, field selectors, iCalendar and vCard projections.
 - **Mail**: folders, messages and attachments, raw MIME downloads, drafts and sending.
 - **Contacts, calendars and To Do**: contact folders, calendars and events, task lists and their tasks.
 - **Incremental sync**: delta queries return only what changed since the last round.

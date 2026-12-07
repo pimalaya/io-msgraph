@@ -112,8 +112,8 @@
 //! distinguish a field left out of a PATCH body from one explicitly
 //! cleared. List operations take borrowed `*Params` structs whose fields
 //! rename to the OData system query options (`$top`, `$select`,
-//! `$filter` among others), flattened into query pairs by
-//! [`v1::query::to_query_pairs`], a tiny no_std serde serializer. Every
+//! `$filter` among others), flattened into query pairs by io-http's
+//! `http_query_serialize`, a no_std serde serializer. Every
 //! listing and delta round answers a [`v1::page::MsgraphPage`], and
 //! [`v1::page::msgraph_page_get`] follows the link it carries, one
 //! `HttpSend` per page, which has to stay on the Graph origin.
@@ -148,7 +148,7 @@
 //! use std::pin::pin;
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::ReadBufferNone,
 //!     io::Io,
 //!     pump::{Pump, PumpState},
 //! };
@@ -176,7 +176,7 @@
 //!
 //! let http_auth = SecretString::from("Bearer token");
 //! let coroutine = pin!(msgraph_user_get(Io::<Http>::new(), &http_auth, "me"));
-//! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+//! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
 //!
 //! let out = loop {
 //!     match pump.resume() {
