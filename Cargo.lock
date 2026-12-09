@@ -374,6 +374,7 @@ name = "io-free-hosts"
 version = "0.1.0"
 dependencies = [
  "io-free",
+ "io-http",
  "io-socks",
  "log",
  "native-tls",
