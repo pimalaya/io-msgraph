@@ -38,7 +38,7 @@ Check the structure yourself against the strict rules (CAIRN.md §8): a discover
 
 - Run every cargo command through the nix devshell: `nix develop --command cargo <...>`.
 - Run `cargo fmt` on the crate after finishing code changes.
-- io-msgraph is an I/O-free library on io-free: every coroutine is an `async fn` asking io-http's `HttpSend` through the one exchange of src/v1/send.rs, and every layer above them sits behind a feature (`client` for the coroutines and the client traits with io-free, io-http, base64-codec, log, secrecy and url, `std` for the client options and the blocking client over io-http's, `ical` and `vcard` for the iCalendar and vCard projections, plus `schemars`). The crate picks no TLS provider. Build both sides of a gate you touch.
+- io-msgraph is an I/O-free library on io-free: every coroutine is an `async fn` asking io-http's `HttpSend` through the one exchange of src/v1/send.rs, and every layer above them sits behind a feature (`client` for the coroutines and the `MsgraphRun` and `MsgraphRunAsync` commands with io-free, io-http, base64-codec, log, secrecy and url, `ical` and `vcard` for the iCalendar and vCard projections, plus `schemars`). The crate ships no client and picks no TLS provider: tests run the commands on `app!` catalogues over a canned net module (tests/common/net.rs), the live suite over io-free-hosts' `net::std`. Build both sides of a gate you touch.
 - Check the bare core too: `cargo build --no-default-features` must stay no_std, with no std leak.
 - The tree follows the API version: everything lives under `v1`, with one module per Microsoft Graph REST resource under `v1::rest`.
 - Public items carry the `Msgraph` domain prefix.

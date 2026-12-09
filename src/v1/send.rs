@@ -23,7 +23,7 @@ use alloc::{
     vec::Vec,
 };
 
-use io_free::{io::Io, net::NetProfile, vocab::Yields};
+use io_free::{io::Io, net::connect::NetProfile, vocab::Yields};
 use io_http::{
     coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send, http_send_error},
     rfc3986::{

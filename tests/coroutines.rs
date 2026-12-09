@@ -1919,17 +1919,9 @@ fn a_cleared_recipient_list_reaches_the_patch() {
 
 /// A request the layer refuses before any byte of it was sent (a scheme
 /// it does not speak, a method that is no token) is no failure of the
-/// exchange: `http_send_error` gives `None` for it, on the send error as
-/// on the client error.
-#[cfg(feature = "std")]
+/// exchange: `http_send_error` gives `None` for it.
 #[test]
 fn http_send_error_is_none_for_a_refusal() {
-    use io_msgraph::v1::{
-        client::error::MsgraphClientError,
-        send::{MsgraphRequest, msgraph_send},
-    };
-    use url::Url;
-
     let auth = SecretString::from("Bearer token");
     let ftp = Url::parse("ftp://graph.microsoft.com/v1.0/me").unwrap();
     let https = Url::parse("https://graph.microsoft.com/v1.0/me").unwrap();
@@ -1940,11 +1932,8 @@ fn http_send_error_is_none_for_a_refusal() {
     ];
 
     for request in requests {
-        let (sent, _) = run(msgraph_send::<_, serde_json::Value>(IO, request), &[]);
+        let (sent, _) = run(msgraph_send::<_, Value>(IO, request), &[]);
         let err = sent.unwrap_err();
-        assert!(err.http_send_error().is_none(), "{err:?}");
-
-        let err = MsgraphClientError::from(err);
         assert!(err.http_send_error().is_none(), "{err:?}");
     }
 }

@@ -1,142 +1,183 @@
-//! # Client traits
+//! # Commands
 //!
-//! The operation surfaces over a scripted host: what they ask, how their
-//! errors read, and the std client's own settings.
+//! The commands of `MsgraphRun` and `MsgraphRunAsync` on test catalogues
+//! over a canned net module: what they write, the session lent from
+//! command to command, and how their errors read.
 
-mod scripted;
+mod common;
 
-use core::{error::Error, future::Future, mem};
+use core::error::Error;
 
-use io_free::net::NetError;
-use io_http::{
-    client::HttpClientError,
-    coroutine::{HttpOutput, HttpSendError},
-    rfc9110::request::HttpRequest,
+use std::{
+    future::Future,
+    pin::pin,
+    task::{Context, Poll, Waker},
 };
-#[cfg(feature = "std")]
-use io_msgraph::v1::client::{connect::MsgraphClientOptions, std::MsgraphClientStd};
+
+use io_free::{
+    net::{NetError, connect::NetProfile},
+    run::Run,
+};
+use io_http::coroutine::HttpSendError;
 use io_msgraph::v1::{
-    client::{MsgraphClient, MsgraphClientAsync, error::MsgraphClientError},
-    send::{MsgraphRequest, MsgraphSendError},
+    client::{MsgraphRun, MsgraphRunAsync, MsgraphSession},
+    page::msgraph_page_get,
+    send::MsgraphSendError,
 };
 use secrecy::SecretString;
-use serde_json::Value;
 
-use crate::scripted::{ok, script};
+use crate::common::{blocking, futures, json_response};
 
-/// A client answering each request with the next canned reply, and
-/// keeping the requests it was asked.
-struct Scripted {
-    replies: Vec<HttpOutput<'static>>,
-    requests: Vec<HttpRequest>,
-    http_auth: SecretString,
-    user_id: String,
+const FOLDER: &str = r#"{ "id": "AAA", "displayName": "Inbox" }"#;
+const USER: &str = r#"{ "id": "U1", "userPrincipalName": "a@example.org" }"#;
+
+fn session(user_id: &str) -> MsgraphSession {
+    let mut session = MsgraphSession::new(SecretString::from("Bearer t"));
+    session.user_id = user_id.into();
+    session
 }
 
-impl Scripted {
-    fn new(user_id: &str, replies: Vec<HttpOutput<'static>>) -> Self {
-        Self {
-            replies,
-            requests: Vec::new(),
-            http_auth: SecretString::from("Bearer t"),
-            user_id: user_id.into(),
+fn ok(body: &str) -> Vec<u8> {
+    json_response("HTTP/1.1 200 OK", body)
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
         }
     }
 }
 
-impl MsgraphClient for Scripted {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MsgraphClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        MsgraphClientError: From<E>,
-    {
-        let run = script(coroutine, mem::take(&mut self.replies));
-        let sent = run.requests().into_iter().cloned();
-        self.requests.extend(sent);
-        Ok(run.output?)
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.http_auth
-    }
-
-    fn user_id(&self) -> &str {
-        &self.user_id
-    }
-}
+fn assert_send<T: Send>(_: T) {}
 
 #[test]
-fn operations_address_the_mailbox_owner_with_the_credential() {
-    let reply = ok(br#"{ "id": "AAA", "displayName": "Inbox" }"#);
-    let mut client = Scripted::new("alice@example.org", vec![reply]);
+fn a_command_addresses_the_mailbox_owner_with_the_credential() {
+    let mut app = blocking::App::new(&());
+    app.modules.net.responses.push_back(ok(FOLDER));
+    let mut session = session("alice@example.org");
 
-    let folder = client.mail_folder_get("inbox").unwrap().response;
-    assert_eq!(folder.id, "AAA");
+    let folder = app.msgraph_mail_folder_get(&mut session, "inbox");
+    assert_eq!(folder.unwrap().response.id, "AAA");
 
-    let [request] = client.requests.try_into().unwrap();
-    assert_eq!(
-        request.url.as_str(),
-        "https://graph.microsoft.com/v1.0/users/alice@example.org/mailFolders/inbox"
+    let written = String::from_utf8(app.modules.net.written).unwrap();
+    let head = "GET /v1.0/users/alice@example.org/mailFolders/inbox HTTP/1.1\r\n";
+    assert!(written.starts_with(head), "{written}");
+    assert!(
+        written
+            .to_lowercase()
+            .contains("authorization: bearer t\r\n"),
+        "{written}"
     );
-    let auth = request
-        .headers
-        .iter()
-        .find(|(name, _)| name == "Authorization");
-    assert_eq!(auth.map(|(_, value)| value.as_str()), Some("Bearer t"));
 }
 
+/// The session keeps its connection alive from command to command.
 #[test]
-fn a_page_link_is_followed_with_its_page_size() {
-    let reply = ok(br#"{ "value": [1, 2] }"#);
-    let mut client = Scripted::new("me", vec![reply]);
+fn commands_lent_one_session_share_its_connection() {
+    let mut app = blocking::App::new(&());
+    app.modules.net.responses.extend([ok(USER), ok(FOLDER)]);
+    let mut session = session("me");
+    session.layer.probe = false;
+
+    app.msgraph_user_get(&mut session).unwrap();
+    app.msgraph_mail_folder_get(&mut session, "inbox").unwrap();
+
+    assert_eq!(app.modules.net.connects.len(), 1);
+}
+
+/// Every request connects with the session's profile, whatever profile
+/// its coroutine asked.
+#[test]
+fn a_command_connects_with_the_session_profile() {
+    let mut app = blocking::App::new(&());
+    app.modules.net.responses.push_back(ok(USER));
+    let mut session = session("me");
+    session.profile = NetProfile(3);
+
+    app.msgraph_user_get(&mut session).unwrap();
+
+    let [connect] = app.modules.net.connects.try_into().unwrap();
+    assert_eq!(connect.profile, NetProfile(3));
+}
+
+/// A coroutine generic over its response runs through the session, as
+/// the commands do.
+#[test]
+fn a_page_link_is_followed_through_the_session() {
+    let mut app = blocking::App::new(&());
+    app.modules
+        .net
+        .responses
+        .push_back(ok(r#"{ "value": [1, 2] }"#));
+    let mut session = session("me");
     let link = "https://graph.microsoft.com/v1.0/me/messages?$skiptoken=abc";
 
-    let page = client.page_get::<u32>(link, Some(2)).unwrap().response;
-    assert_eq!(page.value, [1, 2]);
+    let page = app.run(|io| {
+        session.run(io, async move |http, auth, _| {
+            msgraph_page_get::<_, u32>(http, auth, link, Some(2)).await
+        })
+    });
 
-    let [request] = client.requests.try_into().unwrap();
-    assert_eq!(request.url.as_str(), link);
-    let prefer = request.headers.iter().find(|(name, _)| name == "Prefer");
-    assert_eq!(
-        prefer.map(|(_, value)| value.as_str()),
-        Some("odata.maxpagesize=2")
-    );
-}
+    assert_eq!(page.unwrap().response.value, [1, 2]);
 
-#[test]
-fn a_refused_argument_asks_nothing() {
-    let mut client = Scripted::new("..", Vec::new());
-
-    let err = client.user_get().unwrap_err();
-    assert!(matches!(
-        err,
-        MsgraphClientError::Send(MsgraphSendError::InvalidRequest(_))
-    ));
-    assert!(client.requests.is_empty());
-}
-
-#[test]
-fn a_network_failure_is_told_from_a_refusal() {
-    let lost = MsgraphSendError::Send(HttpSendError::Net(NetError::Interrupted));
-    let err = MsgraphClientError::Send(lost);
-    assert!(matches!(
-        err.http_send_error(),
-        Some(HttpSendError::Net(NetError::Interrupted))
-    ));
-
-    let transport = HttpClientError::Send(HttpSendError::Connect(NetError::Interrupted));
-    let err = MsgraphClientError::Transport(Box::new(transport));
-    assert!(matches!(
-        err.http_send_error(),
-        Some(HttpSendError::Connect(_))
-    ));
-
-    let refused = MsgraphSendError::InvalidRequest("no".into());
+    let written = String::from_utf8(app.modules.net.written).unwrap();
+    let head = "GET /v1.0/me/messages?$skiptoken=abc HTTP/1.1\r\n";
+    assert!(written.starts_with(head), "{written}");
     assert!(
-        MsgraphClientError::Send(refused)
-            .http_send_error()
-            .is_none()
+        written
+            .to_lowercase()
+            .contains("prefer: odata.maxpagesize=2\r\n"),
+        "{written}"
     );
+}
+
+#[test]
+fn a_refused_argument_opens_nothing() {
+    let mut app = blocking::App::new(&());
+    let mut session = session("..");
+
+    let err = app.msgraph_user_get(&mut session).unwrap_err();
+
+    assert!(matches!(err, MsgraphSendError::InvalidRequest(_)));
+    assert!(app.modules.net.connects.is_empty());
+}
+
+#[test]
+fn a_command_runs_on_an_async_catalogue() {
+    let mut app = futures::App::new(&());
+    app.modules.net.responses.push_back(ok(USER));
+    let mut session = session("me");
+
+    let me = block_on(app.msgraph_user_get(&mut session))
+        .unwrap()
+        .response;
+
+    assert_eq!(me.user_principal_name.as_deref(), Some("a@example.org"));
+}
+
+/// The futures of the async commands move onto a spawned task.
+#[test]
+fn async_commands_are_send() {
+    let mut app = futures::App::new(&());
+    let mut session = session("me");
+
+    assert_send(app.msgraph_user_get(&mut session));
+    assert_send(app.msgraph_message_list(&mut session, None, &Default::default()));
+    assert_send(app.msgraph_batch(&mut session, &[]));
+    assert_send(app.msgraph_attachment_create(&mut session, "M1", "a.txt", b"a", None));
+}
+
+/// The `Debug` of a session shows no credential.
+#[test]
+fn session_debug_hides_its_credential() {
+    let session = MsgraphSession::new(SecretString::from("Bearer s3cr3t"));
+    let debug = format!("{session:?}");
+
+    assert!(!debug.contains("s3cr3t"), "{debug}");
+    assert!(debug.contains("\"me\""), "{debug}");
 }
 
 /// No error message repeats the message of an error of its source
@@ -153,13 +194,6 @@ fn no_error_message_repeats_its_source() {
         Box::new(MsgraphSendError::SerializeRequest(json())),
         Box::new(MsgraphSendError::ParseResponse(json())),
         Box::new(MsgraphSendError::ParseUrl(url())),
-        Box::new(MsgraphClientError::Send(MsgraphSendError::Send(lost()))),
-        Box::new(MsgraphClientError::Send(MsgraphSendError::ParseResponse(
-            json(),
-        ))),
-        Box::new(MsgraphClientError::Transport(Box::new(
-            HttpClientError::Send(lost()),
-        ))),
     ];
 
     for err in errors {
@@ -174,79 +208,4 @@ fn no_error_message_repeats_its_source() {
             cur = source.source();
         }
     }
-}
-
-/// An async client whose transport is never reached.
-struct Detached {
-    http_auth: SecretString,
-}
-
-impl MsgraphClientAsync for Detached {
-    async fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MsgraphClientError>
-    where
-        F: Future<Output = Result<T, E>> + Send,
-        T: Send,
-        E: Send,
-        MsgraphClientError: From<E>,
-    {
-        drop(coroutine);
-        let err = MsgraphSendError::InvalidRequest("detached".into());
-        Err(MsgraphClientError::Send(err))
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.http_auth
-    }
-
-    fn user_id(&self) -> &str {
-        "me"
-    }
-}
-
-fn assert_send<T: Send>(_: T) {}
-
-/// The futures of the async twin move onto a spawned task.
-#[test]
-fn async_operations_are_send() {
-    let mut client = Detached {
-        http_auth: SecretString::from("Bearer t"),
-    };
-
-    assert_send(client.user_get());
-    assert_send(client.message_list(None, &Default::default()));
-    assert_send(client.batch(&[]));
-    assert_send(client.page_get::<Value>("https://graph.microsoft.com/", None));
-
-    let request = MsgraphRequest::get(
-        &SecretString::from("Bearer t"),
-        "https://graph.microsoft.com/v1.0/me".parse().unwrap(),
-    );
-    assert_send(MsgraphClientAsync::raw::<Value>(&mut client, request));
-}
-
-/// The std client offers `http/1.1` through ALPN unless the options
-/// name protocols of their own, which replace it.
-#[cfg(feature = "std")]
-#[test]
-fn std_client_offers_http11_unless_the_options_name_protocols() {
-    let http_auth = SecretString::from("Bearer t");
-    let mut client = MsgraphClientStd::new(http_auth.clone(), Default::default());
-    assert_eq!(client.http().layer().alpn, ["http/1.1"]);
-
-    let mut opts = MsgraphClientOptions::default();
-    opts.tls.rustls.alpn = vec!["h2".to_string()];
-    let mut client = MsgraphClientStd::new(http_auth, opts);
-    assert_eq!(client.http().layer().alpn, ["h2"]);
-}
-
-/// The `Debug` of the std client shows no credential.
-#[cfg(feature = "std")]
-#[test]
-fn std_client_debug_hides_its_credential() {
-    let http_auth = SecretString::from("Bearer s3cr3t");
-    let client = MsgraphClientStd::new(http_auth, Default::default());
-    let debug = format!("{client:?}");
-
-    assert!(!debug.contains("s3cr3t"), "{debug}");
-    assert!(debug.contains("\"me\""), "{debug}");
 }
