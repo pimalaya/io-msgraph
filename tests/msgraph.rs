@@ -49,7 +49,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use io_free_hosts::net::view::NetView;
 use io_http::{client::HttpRun, layer::HttpLayer, rfc9110::request::HttpRequest};
 use io_msgraph::v1::{
     client::{MsgraphRun, MsgraphSession},
@@ -77,12 +76,13 @@ use io_msgraph::v1::{
         },
     },
 };
+use io_net_std::view::NetView;
 use secrecy::SecretString;
 use url::{Url, form_urlencoded};
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
+    net: io_net_std;
+    env: io_env_std;
 }
 
 /// The application's configuration: the net view alone, shared with the

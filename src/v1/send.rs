@@ -23,7 +23,7 @@ use alloc::{
     vec::Vec,
 };
 
-use io_free::{io::Io, net::connect::NetProfile, vocab::Yields};
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
     coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send, http_send_error},
     rfc3986::{
@@ -38,6 +38,7 @@ use io_http::{
     },
     rfc9112::send::Http11SendError,
 };
+use io_net::connect::NetProfile;
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};

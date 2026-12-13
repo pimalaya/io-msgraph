@@ -14,16 +14,14 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use io_free::{
-    net::{NetError, connect::NetProfile},
-    run::Run,
-};
+use io_free::run::Run;
 use io_http::coroutine::HttpSendError;
 use io_msgraph::v1::{
     client::{MsgraphRun, MsgraphRunAsync, MsgraphSession},
     page::msgraph_page_get,
     send::MsgraphSendError,
 };
+use io_net::{NetError, connect::NetProfile};
 use secrecy::SecretString;
 
 use crate::common::{blocking, futures, json_response};

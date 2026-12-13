@@ -11,7 +11,6 @@ use core::error::Error;
 
 use std::{sync::LazyLock, time::Duration};
 
-use io_free::net::NetError;
 use io_http::{
     coroutine::{HttpSendError, HttpYield},
     rfc3986::query::{HttpQuerySerializeError, http_query_serialize},
@@ -67,6 +66,7 @@ use io_msgraph::v1::{
         parse_api_error, path_segment, user_path,
     },
 };
+use io_net::NetError;
 use secrecy::SecretString;
 use serde::Serialize;
 use serde_json::Value;
