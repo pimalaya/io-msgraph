@@ -99,3 +99,62 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for MsgraphField<T> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::String, vec, vec::Vec};
+
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+
+    use crate::v1::field::MsgraphField;
+
+    #[derive(Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+    struct Body {
+        #[serde(default, skip_serializing_if = "MsgraphField::is_unset")]
+        name: MsgraphField<String>,
+        #[serde(default, skip_serializing_if = "MsgraphField::is_unset")]
+        phones: MsgraphField<Vec<String>>,
+    }
+
+    #[test]
+    fn unset_fields_are_omitted() {
+        let body = serde_json::to_value(Body::default()).unwrap();
+        assert_eq!(body, json!({}));
+    }
+
+    #[test]
+    fn null_fields_serialize_as_explicit_null() {
+        let body = Body {
+            name: MsgraphField::Null,
+            phones: MsgraphField::Null,
+        };
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            json!({ "name": null, "phones": null })
+        );
+    }
+
+    #[test]
+    fn set_fields_serialize_as_values_including_empty_collections() {
+        let body = Body {
+            name: MsgraphField::Set(String::from("Jane")),
+            phones: MsgraphField::Set(vec![]),
+        };
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            json!({ "name": "Jane", "phones": [] })
+        );
+    }
+
+    #[test]
+    fn deserialization_distinguishes_missing_from_null() {
+        let body: Body = serde_json::from_value(json!({ "name": null })).unwrap();
+        assert_eq!(body.name, MsgraphField::Null);
+        assert_eq!(body.phones, MsgraphField::Unset);
+
+        let body: Body = serde_json::from_value(json!({ "phones": ["+33"] })).unwrap();
+        assert_eq!(body.name, MsgraphField::Unset);
+        assert_eq!(body.phones, MsgraphField::Set(vec![String::from("+33")]));
+    }
+}

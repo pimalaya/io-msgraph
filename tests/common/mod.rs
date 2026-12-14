@@ -10,12 +10,7 @@ pub mod net;
 
 use std::{future::Future, pin::pin};
 
-use io_free::{
-    buffer::{ReadBufferNone, ReadBuffers},
-    io::Io,
-    pump::{Pump, PumpState},
-    run::Run,
-};
+use io_free::{buffer::ReadBuffers, io::Io, run::Run};
 use io_http::{
     coroutine::Http,
     layer::{HttpLayer, http_layer},
@@ -26,14 +21,18 @@ pub const IO: Io<Http> = Io::new();
 
 /// A blocking catalogue over the canned net module.
 pub mod blocking {
-    io_free::app! {
+    use io_free::app;
+
+    app! {
         net: crate::common::net;
     }
 }
 
 /// An asynchronous catalogue over the canned net module.
 pub mod futures {
-    io_free::app_async! {
+    use io_free::app_async;
+
+    app_async! {
         net: crate::common::net;
     }
 }
@@ -55,17 +54,6 @@ pub fn run<F: Future>(coroutine: F, response: &[u8]) -> (F::Output, Vec<u8>) {
     });
 
     (output, app.modules.net.written)
-}
-
-/// Runs `coroutine`, which must complete without asking anything.
-pub fn refused<F: Future>(coroutine: F) -> F::Output {
-    let coroutine = pin!(coroutine);
-    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
-
-    match pump.resume() {
-        PumpState::Complete(output) => output,
-        PumpState::Yielded { .. } => panic!("expected no request"),
-    }
 }
 
 pub fn json_response(status_line: &str, body: &str) -> Vec<u8> {

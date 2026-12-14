@@ -69,3 +69,33 @@ pub enum MsgraphTodoWellknownListName {
     #[serde(other)]
     UnknownFutureValue,
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::v1::{page::MsgraphPage, rest::users::todo::lists::*};
+
+    /// A well-known name this version does not know reads as
+    /// `UnknownFutureValue`.
+    #[test]
+    fn todo_list_list_reads_the_built_in_lists() {
+        let body = r#"{
+            "value": [
+                { "@odata.etag": "W/\"vpgg2g==\"", "displayName": "Tasks", "isOwner": true,
+                  "isShared": false, "wellknownListName": "defaultList", "id": "TL1" },
+                { "displayName": "Later", "wellknownListName": "somethingNew", "id": "TL2" }
+            ]
+        }"#;
+
+        let out: MsgraphPage<MsgraphTodoList> = serde_json::from_str(body).unwrap();
+
+        assert_eq!(out.value[0].etag.as_deref(), Some("W/\"vpgg2g==\""));
+        assert_eq!(
+            out.value[0].wellknown_list_name,
+            Some(MsgraphTodoWellknownListName::DefaultList)
+        );
+        assert_eq!(
+            out.value[1].wellknown_list_name,
+            Some(MsgraphTodoWellknownListName::UnknownFutureValue)
+        );
+    }
+}

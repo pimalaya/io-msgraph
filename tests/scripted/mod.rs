@@ -155,3 +155,34 @@ fn kind(reply: Option<&HttpOutput<'static>>) -> &'static str {
         _ => "nothing",
     }
 }
+
+/// Runs `coroutine`, which must complete without asking anything.
+pub fn refused<F: Future>(coroutine: F) -> F::Output {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+
+    match pump.resume() {
+        PumpState::Complete(output) => output,
+        PumpState::Yielded { .. } => panic!("expected no request"),
+    }
+}
+
+/// Runs `coroutine` answering its one request with `reply`; gives the
+/// output and the request as HTTP/1.1 writes it.
+pub fn exchange<F: Future>(coroutine: F, reply: HttpOutput<'static>) -> (F::Output, Vec<u8>) {
+    let run = script(coroutine, vec![reply]);
+    let wire = run.wire().into_bytes();
+    (run.output, wire)
+}
+
+/// A reply to `HttpSend`: a response of `status` carrying the JSON `body`.
+pub fn json(status: u16, body: &str) -> HttpOutput<'static> {
+    let headers = [("Content-Type", "application/json")];
+    HttpOutput::Send(Ok(response(status, &headers, body.as_bytes())))
+}
+
+/// A reply to `HttpSend`: a response of `status` carrying `headers` and
+/// `body`.
+pub fn raw(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpOutput<'static> {
+    HttpOutput::Send(Ok(response(status, headers, body)))
+}

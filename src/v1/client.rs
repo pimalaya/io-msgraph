@@ -9,9 +9,10 @@
 //! `app!`, a net module among its modules, and calls the commands on it.
 //!
 //! ```rust,ignore
+//! use io_free::app;
 //! use io_msgraph::v1::client::{MsgraphRun, MsgraphSession};
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //! }
 //!
@@ -28,6 +29,7 @@ use io_free::{
     buffer::ReadBufferNone,
     io::Io,
     pump::{Pump, PumpState},
+    run_traits,
 };
 use io_http::{coroutine::Http, layer::HttpLayer};
 use io_net::{NetIo, connect::NetProfile};
@@ -259,7 +261,7 @@ impl MsgraphSession {
     }
 }
 
-io_free::run_traits! {
+run_traits! {
     /// The Microsoft Graph commands, run blocking on a catalogue.
     ///
     /// Each command runs one coroutine through [`MsgraphSession::run`] and
@@ -1249,5 +1251,24 @@ io_free::run_traits! {
         session.run(io, async move |http, auth, user| {
             msgraph_mail_send_mime(http, auth, user, raw).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use secrecy::SecretString;
+
+    use crate::v1::client::MsgraphSession;
+
+    /// The `Debug` of a session shows no credential.
+    #[test]
+    fn session_debug_hides_its_credential() {
+        let session = MsgraphSession::new(SecretString::from("Bearer s3cr3t"));
+        let debug = format!("{session:?}");
+
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains("\"me\""), "{debug}");
     }
 }

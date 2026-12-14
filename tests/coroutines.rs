@@ -7,19 +7,16 @@
 mod common;
 mod scripted;
 
-use core::error::Error;
-
-use std::{sync::LazyLock, time::Duration};
+use std::sync::LazyLock;
 
 use io_http::{
     coroutine::{HttpSendError, HttpYield},
-    rfc3986::query::{HttpQuerySerializeError, http_query_serialize},
     rfc9110::{request::HttpRequestError, send::HTTP_DEFAULT_MAX_BODY_LEN},
     rfc9112::send::Http11SendError,
 };
 use io_msgraph::v1::{
     field::MsgraphField,
-    rest::batch::{MsgraphBatchRequest, MsgraphBatchResponses, msgraph_batch},
+    rest::batch::{MsgraphBatchRequest, msgraph_batch},
     rest::users::{
         contact_folders::{
             MsgraphContactFolder, create::msgraph_contact_folder_create,
@@ -37,8 +34,8 @@ use io_msgraph::v1::{
         get::msgraph_user_get,
         mail_folders::{
             MsgraphMailFolder, create::msgraph_mail_folder_create,
-            delete::msgraph_mail_folder_delete, list::MsgraphMailFolderListParams,
-            list::msgraph_mail_folder_list, permanent_delete::msgraph_mail_folder_permanent_delete,
+            delete::msgraph_mail_folder_delete, list::msgraph_mail_folder_list,
+            permanent_delete::msgraph_mail_folder_permanent_delete,
             update::msgraph_mail_folder_update,
         },
         messages::{
@@ -61,20 +58,16 @@ use io_msgraph::v1::{
         },
         send_mail::msgraph_mail_send_mime,
     },
-    send::{
-        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, msgraph_send, msgraph_send_bytes,
-        parse_api_error, path_segment, user_path,
-    },
+    send::{MsgraphRequest, MsgraphSendError, msgraph_send, msgraph_send_bytes},
 };
 use io_net::NetError;
 use secrecy::SecretString;
-use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
 use crate::{
-    common::{IO, empty_response, http_response, json_response, refused, run, text_response},
-    scripted::{fail, ok, script, send_with},
+    common::{IO, empty_response, json_response, run, text_response},
+    scripted::{exchange, fail, json, ok, raw, refused, script, send_with},
 };
 
 /// The credential every request carries, living as long as the
@@ -163,53 +156,6 @@ fn batch_posts_requests_and_parses_responses() {
     assert!(
         matches!(err, Err(MsgraphSendError::Api(ref err)) if err.status == 404 && err.code == "ErrorFolderNotFound")
     );
-}
-
-/// Line breaks and missing padding decode, a stray byte fails.
-#[test]
-fn batch_response_decodes_base64_bodies_and_retry_after() {
-    let body = r#"{
-        "responses": [
-            { "id": "1", "status": 200, "headers": { "Content-Type": "message/rfc822" }, "body": "U3ViamVjdDogSGkNCg0KSGVsbG8=" },
-            { "id": "2", "status": 204, "body": null },
-            { "id": "3", "status": 200, "body": "not base64!" },
-            { "id": "4", "status": 200, "body": { "id": "AAA" } },
-            { "id": "5", "status": 429, "headers": { "Retry-After": "7" }, "body": { "error": { "code": "TooManyRequests", "message": "Throttled" } } },
-            { "id": "6", "status": 503, "headers": { "retry-after": "Wed, 21 Oct 2026 07:28:00 GMT" } },
-            { "id": "7", "status": 200, "body": "U3ViamVjdDogSGkNCg0K\r\nSGVsbG8" },
-            { "id": "8", "status": 200, "body": "U3ViamVjdDogSGkNCg0K*SGVsbG8=" }
-        ]
-    }"#;
-
-    let responses: MsgraphBatchResponses = serde_json::from_str(body).unwrap();
-    let mut responses = responses.responses.into_iter();
-    let mut next = || responses.next().unwrap();
-
-    assert_eq!(next().bytes().unwrap(), b"Subject: Hi\r\n\r\nHello");
-    assert!(next().bytes().unwrap().is_empty());
-    assert!(matches!(
-        next().bytes(),
-        Err(MsgraphSendError::ParseResponse(_))
-    ));
-    assert!(matches!(
-        next().bytes(),
-        Err(MsgraphSendError::ParseResponse(_))
-    ));
-
-    let throttled = next();
-    assert_eq!(throttled.retry_after(), Some(7));
-    let err = throttled.bytes().unwrap_err();
-    assert_eq!(err.status(), Some(429));
-    assert_eq!(err.retry_after(), Some(Duration::from_secs(7)));
-    assert!(err.is_retryable());
-
-    assert_eq!(next().retry_after(), None);
-
-    assert_eq!(next().bytes().unwrap(), b"Subject: Hi\r\n\r\nHello");
-    assert!(matches!(
-        next().bytes(),
-        Err(MsgraphSendError::ParseResponse(_))
-    ));
 }
 
 #[test]
@@ -308,7 +254,7 @@ fn a_token_holding_a_line_break_never_reaches_the_wire() {
 #[test]
 fn deletes_folder_issues_delete() {
     let coroutine = msgraph_mail_folder_delete(IO, auth(), "me", "AAA");
-    let (result, written) = run(coroutine, &empty_response("HTTP/1.1 204 No Content"));
+    let (result, written) = exchange(coroutine, raw(204, &[], b""));
 
     result.unwrap();
 
@@ -351,10 +297,7 @@ fn message_list_builds_odata_query() {
     };
 
     let coroutine = msgraph_message_list(IO, auth(), "me", Some("inbox"), &params, None);
-    let (result, written) = run(
-        coroutine,
-        &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
-    );
+    let (result, written) = exchange(coroutine, json(200, r#"{ "value": [] }"#));
     assert!(result.is_ok());
 
     let request = String::from_utf8_lossy(&written);
@@ -386,7 +329,7 @@ fn message_list_expands_an_extended_property() {
     };
 
     let coroutine = msgraph_message_list(IO, auth(), "me", Some("inbox"), &params, None);
-    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let (result, written) = exchange(coroutine, json(200, body));
     let value = result.unwrap().response.value;
 
     let request = String::from_utf8_lossy(&written);
@@ -432,7 +375,7 @@ fn message_list_selects_internet_message_headers() {
     };
 
     let coroutine = msgraph_message_list(IO, auth(), "me", Some("inbox"), &params, None);
-    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let (result, written) = exchange(coroutine, json(200, body));
     let value = result.unwrap().response.value;
 
     let request = String::from_utf8_lossy(&written);
@@ -483,7 +426,7 @@ fn message_delta_parses_changes_and_removals() {
     }"#;
 
     let coroutine = msgraph_message_delta(IO, auth(), "me", None, None, None);
-    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let (result, written) = exchange(coroutine, json(200, body));
     let out = result.unwrap();
 
     let request = String::from_utf8_lossy(&written);
@@ -560,10 +503,7 @@ fn message_delta_builds_folder_scoped_url_with_select() {
         Some("id,subject,isRead"),
         None,
     );
-    let (result, written) = run(
-        coroutine,
-        &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
-    );
+    let (result, written) = exchange(coroutine, json(200, r#"{ "value": [] }"#));
     assert!(result.is_ok());
 
     let request = String::from_utf8_lossy(&written);
@@ -603,10 +543,7 @@ fn message_delta_prefers_page_size_on_first_and_next_requests() {
         max_page_size: Some(1000),
     };
     let coroutine = msgraph_message_delta_with_params(IO, auth(), "me", Some("inbox"), &params);
-    let (result, written) = run(
-        coroutine,
-        &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
-    );
+    let (result, written) = exchange(coroutine, json(200, r#"{ "value": [] }"#));
     assert!(result.is_ok());
 
     let request = String::from_utf8_lossy(&written);
@@ -635,10 +572,7 @@ fn message_delta_prefers_page_size_on_first_and_next_requests() {
     let link =
         "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=abc";
     let coroutine = msgraph_message_delta_from_link(IO, auth(), link, Some(1000));
-    let (result, written) = run(
-        coroutine,
-        &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
-    );
+    let (result, written) = exchange(coroutine, json(200, r#"{ "value": [] }"#));
     assert!(result.is_ok());
 
     let request = String::from_utf8_lossy(&written);
@@ -654,10 +588,7 @@ fn message_delta_prefers_page_size_on_first_and_next_requests() {
 #[test]
 fn message_delta_takes_the_page_size_last() {
     let coroutine = msgraph_message_delta(IO, auth(), "me", None, None, Some(25));
-    let (result, written) = run(
-        coroutine,
-        &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
-    );
+    let (result, written) = exchange(coroutine, json(200, r#"{ "value": [] }"#));
     assert!(result.is_ok());
 
     let request = String::from_utf8_lossy(&written);
@@ -674,10 +605,7 @@ fn message_delta_takes_the_page_size_last() {
 #[test]
 fn message_delta_prefers_nothing_unless_asked() {
     let coroutine = msgraph_message_delta(IO, auth(), "me", Some("inbox"), Some("id"), None);
-    let (result, written) = run(
-        coroutine,
-        &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
-    );
+    let (result, written) = exchange(coroutine, json(200, r#"{ "value": [] }"#));
     assert!(result.is_ok());
     let request = String::from_utf8_lossy(&written);
     assert!(!request.contains("Prefer:"), "got: {request}");
@@ -685,10 +613,7 @@ fn message_delta_prefers_nothing_unless_asked() {
 
     let link = "https://graph.microsoft.com/v1.0/me/messages/delta?$skiptoken=abc";
     let coroutine = msgraph_message_delta_from_link(IO, auth(), link, None);
-    let (result, written) = run(
-        coroutine,
-        &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
-    );
+    let (result, written) = exchange(coroutine, json(200, r#"{ "value": [] }"#));
     assert!(result.is_ok());
     let request = String::from_utf8_lossy(&written);
     assert!(!request.contains("Prefer:"), "got: {request}");
@@ -699,10 +624,7 @@ fn contact_and_event_delta_prefer_page_size_when_asked() {
     use io_msgraph::v1::rest::users::events::delta::msgraph_event_delta_from_link;
 
     let contacts = msgraph_contact_delta(IO, auth(), "me", None, Some("id"), Some(500));
-    let (result, written) = run(
-        contacts,
-        &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
-    );
+    let (result, written) = exchange(contacts, json(200, r#"{ "value": [] }"#));
     assert!(result.is_ok());
     let request = String::from_utf8_lossy(&written);
     assert!(
@@ -712,10 +634,7 @@ fn contact_and_event_delta_prefer_page_size_when_asked() {
 
     let link = "https://graph.microsoft.com/v1.0/me/calendarView/delta?$skiptoken=abc";
     let events = msgraph_event_delta_from_link(IO, auth(), link, Some(200));
-    let (result, written) = run(
-        events,
-        &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
-    );
+    let (result, written) = exchange(events, json(200, r#"{ "value": [] }"#));
     assert!(result.is_ok());
     let request = String::from_utf8_lossy(&written);
     assert!(
@@ -782,7 +701,7 @@ fn message_get_selects_and_expands_only_when_asked() {
         Some("internetMessageHeaders"),
         Some("x"),
     );
-    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let (result, written) = exchange(coroutine, json(200, body));
     let message = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -800,10 +719,7 @@ fn message_get_selects_and_expands_only_when_asked() {
     );
 
     let coroutine = msgraph_message_get(IO, auth(), "me", "MSG1", None, None);
-    let (result, written) = run(
-        coroutine,
-        &json_response("HTTP/1.1 200 OK", r#"{ "id": "MSG1" }"#),
-    );
+    let (result, written) = exchange(coroutine, json(200, r#"{ "id": "MSG1" }"#));
     assert!(result.is_ok());
 
     let request = String::from_utf8_lossy(&written);
@@ -843,84 +759,16 @@ fn send_mail_mime_base64_encodes_body() {
 }
 
 #[test]
-fn api_error_envelope_is_surfaced() {
-    let body =
-        r#"{ "error": { "code": "ErrorItemNotFound", "message": "The folder does not exist." } }"#;
-
-    let params = Default::default();
-    let coroutine = msgraph_mail_folder_list(IO, auth(), "me", &params);
-    let (result, _) = run(coroutine, &json_response("HTTP/1.1 404 Not Found", body));
-
-    match result.unwrap_err() {
-        MsgraphSendError::Api(err) => {
-            assert_eq!(err.status, 404);
-            assert_eq!(err.code, "ErrorItemNotFound");
-            assert_eq!(err.message, "The folder does not exist.");
-        }
-        err => panic!("unexpected error: {err:?}"),
-    }
-}
-
-#[test]
-fn an_api_error_carries_what_its_headers_ask() {
-    let body = r#"{ "error": { "code": "TooManyRequests", "message": "Slow down.",
-        "innerError": { "request-id": "from-the-body", "date": "2026-11-13T10:00:00" } } }"#;
-    let throttled = http_response(
-        "HTTP/1.1 429 Too Many Requests",
-        &[
-            ("Connection", "close"),
-            ("Retry-After", "17"),
-            ("request-id", "9f1c2d3e"),
-        ],
-        body.as_bytes(),
-    );
-
-    let params = Default::default();
-    let coroutine = msgraph_mail_folder_list(IO, auth(), "me", &params);
-    let err = run(coroutine, &throttled).0.unwrap_err();
-
-    assert_eq!(err.retry_after(), Some(Duration::from_secs(17)));
-    assert!(err.is_throttled());
-    let api = err.api().unwrap();
-    assert_eq!(api.method, "GET");
-    assert_eq!(api.request_id.as_deref(), Some("9f1c2d3e"));
-
-    let challenge = r#"Bearer realm="", error="insufficient_claims", claims="eyJhY2Nlc3M""#;
-    let unauthorized = http_response(
-        "HTTP/1.1 401 Unauthorized",
-        &[
-            ("Connection", "keep-alive"),
-            ("WWW-Authenticate", challenge),
-            ("Retry-After", "Wed, 21 Oct 2026 07:28:00 GMT"),
-        ],
-        body.as_bytes(),
-    );
-
-    let params = Default::default();
-    let coroutine = msgraph_mail_folder_list(IO, auth(), "me", &params);
-    let err = run(coroutine, &unauthorized).0.unwrap_err();
-
-    let api = err.api().unwrap();
-    assert_eq!(api.www_authenticate.as_deref(), Some(challenge));
-    assert_eq!(api.request_id.as_deref(), Some("from-the-body"));
-    assert_eq!(api.retry_after, None);
-    assert!(!err.is_retryable());
-}
-
-#[test]
 fn a_response_carries_its_headers() {
-    let answered = http_response(
-        "HTTP/1.1 200 OK",
-        &[
-            ("Connection", "keep-alive"),
-            ("Preference-Applied", "odata.maxpagesize=5"),
-        ],
+    let answered = raw(
+        200,
+        &[("Preference-Applied", "odata.maxpagesize=5")],
         br#"{ "value": [] }"#,
     );
 
     let params = Default::default();
     let coroutine = msgraph_mail_folder_list(IO, auth(), "me", &params);
-    let out = run(coroutine, &answered).0.unwrap();
+    let out = exchange(coroutine, answered).0.unwrap();
 
     let applied = out
         .headers
@@ -930,20 +778,6 @@ fn a_response_carries_its_headers() {
         applied.map(|(_, value)| value.as_str()),
         Some("odata.maxpagesize=5")
     );
-}
-
-#[test]
-fn parse_api_error_falls_back_on_missing_message_and_non_json() {
-    let (status, code, message) =
-        parse_api_error(404, br#"{ "error": { "code": "ErrorItemNotFound" } }"#);
-    assert_eq!(status, 404);
-    assert_eq!(code, "ErrorItemNotFound");
-    assert_eq!(message, "unknown Microsoft Graph API error");
-
-    let (status, code, message) = parse_api_error(502, b"upstream failure");
-    assert_eq!(status, 502);
-    assert_eq!(code, "unknown");
-    assert_eq!(message, "upstream failure");
 }
 
 #[test]
@@ -1102,7 +936,7 @@ fn rejects_empty_contact_folder_name() {
 #[test]
 fn deletes_contact_folder_issues_delete() {
     let coroutine = msgraph_contact_folder_delete(IO, auth(), "me", "AAA");
-    let (result, written) = run(coroutine, &empty_response("HTTP/1.1 204 No Content"));
+    let (result, written) = exchange(coroutine, raw(204, &[], b""));
 
     result.unwrap();
 
@@ -1124,10 +958,7 @@ fn contact_list_builds_odata_query() {
     };
 
     let coroutine = msgraph_contact_list(IO, auth(), "me", Some("AAA"), &params, None);
-    let (result, written) = run(
-        coroutine,
-        &json_response("HTTP/1.1 200 OK", r#"{ "value": [] }"#),
-    );
+    let (result, written) = exchange(coroutine, json(200, r#"{ "value": [] }"#));
     assert!(result.is_ok());
 
     let request = String::from_utf8_lossy(&written);
@@ -1150,7 +981,7 @@ fn contact_delta_parses_changes_and_removals() {
     }"#;
 
     let coroutine = msgraph_contact_delta(IO, auth(), "me", Some("AAA"), Some("id"), None);
-    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let (result, written) = exchange(coroutine, json(200, body));
     let out = result.unwrap();
 
     let request = String::from_utf8_lossy(&written);
@@ -1261,20 +1092,6 @@ fn deletes_contact_issues_delete() {
         request.starts_with("DELETE /v1.0/me/contacts/CT1"),
         "got: {request}"
     );
-}
-
-#[test]
-fn query_pairs_rename_to_odata_options() {
-    let params = MsgraphMailFolderListParams {
-        top: Some(10),
-        include_hidden_folders: Some(true),
-        ..Default::default()
-    };
-
-    let pairs = http_query_serialize(&params).unwrap();
-    assert!(pairs.contains(&(String::from("$top"), String::from("10"))));
-    assert!(pairs.contains(&(String::from("includeHiddenFolders"), String::from("true"))));
-    assert_eq!(pairs.len(), 2);
 }
 
 #[test]
@@ -1572,7 +1389,7 @@ fn event_delta_parses_changes_and_removals() {
         "2027-01-01T00:00:00Z",
         None,
     );
-    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let (result, written) = exchange(coroutine, json(200, body));
     let out = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -1584,41 +1401,6 @@ fn event_delta_parses_changes_and_removals() {
     assert!(out.value[0].removed.is_none());
     assert_eq!(out.value[1].removed.as_ref().unwrap().reason, "deleted");
     assert!(out.delta_link.unwrap().contains("deltatoken=abc"));
-}
-
-#[test]
-fn todo_list_list_reads_the_built_in_lists() {
-    use io_msgraph::v1::rest::users::todo::lists::{
-        MsgraphTodoWellknownListName,
-        list::{MsgraphTodoListListParams, msgraph_todo_list_list},
-    };
-
-    let body = r#"{
-        "value": [
-            { "@odata.etag": "W/\"vpgg2g==\"", "displayName": "Tasks", "isOwner": true,
-              "isShared": false, "wellknownListName": "defaultList", "id": "TL1" },
-            { "displayName": "Later", "wellknownListName": "somethingNew", "id": "TL2" }
-        ]
-    }"#;
-    let params = MsgraphTodoListListParams::default();
-    let coroutine = msgraph_todo_list_list(IO, auth(), "alice@example.com", &params);
-    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
-    let out = result.unwrap().response;
-
-    let request = String::from_utf8_lossy(&written);
-    assert!(
-        request.starts_with("GET /v1.0/users/alice@example.com/todo/lists?"),
-        "got: {request}"
-    );
-    assert_eq!(out.value[0].etag.as_deref(), Some("W/\"vpgg2g==\""));
-    assert_eq!(
-        out.value[0].wellknown_list_name,
-        Some(MsgraphTodoWellknownListName::DefaultList)
-    );
-    assert_eq!(
-        out.value[1].wellknown_list_name,
-        Some(MsgraphTodoWellknownListName::UnknownFutureValue)
-    );
 }
 
 #[test]
@@ -1720,7 +1502,7 @@ fn todo_task_delta_parses_changes_and_removals() {
         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/todo/lists/TL1/tasks/delta?$deltatoken=abc"
     }"#;
     let coroutine = msgraph_todo_task_delta(IO, auth(), "me", "TL1", None, Some(50));
-    let (result, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", body));
+    let (result, written) = exchange(coroutine, json(200, body));
     let out = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -1750,9 +1532,9 @@ fn rejects_an_attachment_over_what_one_request_takes() {
     let limit = 3 * 1024 * 1024;
     let content = vec![0; limit + 1];
 
-    let created = json_response("HTTP/1.1 201 Created", r#"{ "id": "AT1" }"#);
+    let created = json(201, r#"{ "id": "AT1" }"#);
     let fits = msgraph_attachment_create(IO, auth(), "me", "ID1", "a.bin", &content[..limit], None);
-    assert!(run(fits, &created).0.is_ok());
+    assert!(exchange(fits, created).0.is_ok());
 
     let over = refused(msgraph_attachment_create(
         IO,
@@ -1816,12 +1598,12 @@ fn a_listing_follows_its_next_link() {
     }"#;
     let params = Default::default();
     let list = msgraph_mail_folder_list(IO, auth(), "me", &params);
-    let (result, _) = run(list, &json_response("HTTP/1.1 200 OK", first));
+    let (result, _) = exchange(list, json(200, first));
     let link = result.unwrap().response.next_link.unwrap();
 
     let last = r#"{ "value": [{ "id": "BBB", "displayName": "Archive" }], "@odata.count": 2 }"#;
     let next = msgraph_page_get::<_, MsgraphMailFolder>(IO, auth(), &link, Some(5));
-    let (result, written) = run(next, &json_response("HTTP/1.1 200 OK", last));
+    let (result, written) = exchange(next, json(200, last));
     let page = result.unwrap().response;
 
     let request = String::from_utf8_lossy(&written);
@@ -1852,161 +1634,9 @@ fn a_listing_follows_its_next_link() {
     }
 }
 
-#[test]
-fn a_server_error_is_retryable_only_where_a_repeat_is_safe() {
-    let body = r#"{ "error": { "code": "ServiceUnavailable", "message": "Try later." } }"#;
-    let unavailable = json_response("HTTP/1.1 503 Service Unavailable", body);
-
-    let send = msgraph_mail_send_mime(IO, auth(), "me", b"Subject: hi\r\n\r\nbody");
-    let err = run(send, &unavailable).0.unwrap_err();
-    assert!(!err.is_retryable(), "a mail may have left: {err}");
-
-    let params = Default::default();
-    let list = msgraph_mail_folder_list(IO, auth(), "me", &params);
-    let err = run(list, &unavailable).0.unwrap_err();
-    assert!(err.is_retryable(), "{err}");
-
-    let delete = msgraph_mail_folder_delete(IO, auth(), "me", "AAA");
-    let err = run(delete, &unavailable).0.unwrap_err();
-    assert!(!err.is_retryable(), "a delete may have landed: {err}");
-
-    let throttled = json_response("HTTP/1.1 429 Too Many Requests", body);
-    let send = msgraph_mail_send_mime(IO, auth(), "me", b"Subject: hi\r\n\r\nbody");
-    let err = run(send, &throttled).0.unwrap_err();
-    assert!(
-        err.is_retryable(),
-        "a throttled request was not taken: {err}"
-    );
-}
-
-/// A list left alone stays out of the patch, and Graph keeps it.
-#[test]
-fn a_cleared_recipient_list_reaches_the_patch() {
-    let patch = MsgraphMessage {
-        to_recipients: MsgraphField::Set(vec![]),
-        cc_recipients: MsgraphField::Set(vec![]),
-        bcc_recipients: MsgraphField::Set(vec![]),
-        reply_to: MsgraphField::Set(vec![]),
-        ..Default::default()
-    };
-    let coroutine = msgraph_message_update(IO, auth(), "me", "ID1", &patch);
-    let (_, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", "{}"));
-
-    let request = String::from_utf8_lossy(&written);
-    for list in ["toRecipients", "ccRecipients", "bccRecipients", "replyTo"] {
-        assert!(
-            request.contains(&format!("\"{list}\":[]")),
-            "got: {request}"
-        );
-    }
-
-    let patch = MsgraphMessage {
-        is_read: Some(true),
-        ..Default::default()
-    };
-    let coroutine = msgraph_message_update(IO, auth(), "me", "ID1", &patch);
-    let (_, written) = run(coroutine, &json_response("HTTP/1.1 200 OK", "{}"));
-    assert!(!String::from_utf8_lossy(&written).contains("Recipients"));
-
-    let read: MsgraphMessage = serde_json::from_str(
-        r#"{ "toRecipients": [{ "emailAddress": { "address": "a@x.org" } }], "ccRecipients": [] }"#,
-    )
-    .unwrap();
-    assert_eq!(read.to_recipients.as_option().map(Vec::len), Some(1));
-    assert_eq!(read.cc_recipients, MsgraphField::Set(vec![]));
-    assert!(read.bcc_recipients.is_unset());
-}
-
-/// A request the layer refuses before any byte of it was sent (a scheme
-/// it does not speak, a method that is no token) is no failure of the
-/// exchange: `http_send_error` gives `None` for it.
-#[test]
-fn http_send_error_is_none_for_a_refusal() {
-    let auth = SecretString::from("Bearer token");
-    let ftp = Url::parse("ftp://graph.microsoft.com/v1.0/me").unwrap();
-    let https = Url::parse("https://graph.microsoft.com/v1.0/me").unwrap();
-
-    let requests = [
-        MsgraphRequest::get(&auth, ftp),
-        MsgraphRequest::with_method(&auth, "GE T", https, None, Vec::new()),
-    ];
-
-    for request in requests {
-        let (sent, _) = run(msgraph_send::<_, Value>(IO, request), &[]);
-        let err = sent.unwrap_err();
-        assert!(err.http_send_error().is_none(), "{err:?}");
-    }
-}
-
 fn request() -> MsgraphRequest {
     let url = Url::parse("https://graph.microsoft.com/v1.0/me").unwrap();
     MsgraphRequest::get(&SecretString::from("Bearer t"), url)
-}
-
-#[test]
-fn a_path_segment_keeps_a_graph_id_and_encodes_separators() {
-    let id = "AAMkAGI2T-_x=";
-    assert_eq!(path_segment(id).unwrap(), id);
-    assert_eq!(path_segment("A/B?c#d e%").unwrap(), "A%2FB%3Fc%23d%20e%25");
-    assert_eq!(path_segment("Envoyés").unwrap(), "Envoy%C3%A9s");
-    assert_eq!(
-        user_path("a b@example.org").unwrap(),
-        "users/a%20b@example.org"
-    );
-    assert_eq!(user_path("me").unwrap(), "me");
-}
-
-#[test]
-fn a_path_segment_refuses_what_url_resolution_drops() {
-    for raw in ["", ".", "..", ".\t.", "a\nb"] {
-        let err = path_segment(raw).unwrap_err();
-        assert!(matches!(err, MsgraphSendError::InvalidRequest(_)));
-
-        let err = user_path(raw).unwrap_err();
-        assert!(matches!(err, MsgraphSendError::InvalidRequest(_)));
-    }
-}
-
-/// The URL is built as a listing builds it: no request goes out
-/// without its parameters, and the cause is said once.
-#[test]
-fn a_parameter_the_serializer_refuses_fails_the_call() {
-    #[derive(Serialize)]
-    struct Nested {
-        top: u32,
-    }
-
-    #[derive(Serialize)]
-    struct Params {
-        #[serde(rename = "$top")]
-        top: Option<u32>,
-        nested: Nested,
-    }
-
-    let build = |params: &Params| -> Result<Url, MsgraphSendError> {
-        let mut url = Url::parse(MSGRAPH_API_BASE)?.join("me/mailFolders")?;
-        url.query_pairs_mut()
-            .extend_pairs(http_query_serialize(params)?);
-
-        Ok(url)
-    };
-
-    let params = Params {
-        top: Some(10),
-        nested: Nested { top: 1 },
-    };
-    let err = build(&params).unwrap_err();
-    let cause = HttpQuerySerializeError::UnsupportedShape;
-
-    assert!(
-        matches!(err, MsgraphSendError::InvalidRequest(_)),
-        "{err:?}"
-    );
-    assert_eq!(
-        err.to_string(),
-        format!("Invalid Microsoft Graph request: {cause}")
-    );
-    assert!(err.source().is_none());
 }
 
 #[test]

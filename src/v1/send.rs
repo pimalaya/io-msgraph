@@ -630,3 +630,227 @@ pub fn parse_api_error(http_status: u16, body: &[u8]) -> (u16, String, String) {
         (http_status, String::from("unknown"), message)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::{error::Error, time::Duration};
+
+    use alloc::{
+        boxed::Box,
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
+
+    use io_http::{
+        coroutine::HttpSendError,
+        rfc3986::query::{HttpQuerySerializeError, http_query_serialize},
+        rfc9110::{request::HttpRequestError, response::HttpResponse, status::HttpStatusCode},
+        rfc9112::send::Http11SendError,
+    };
+    use io_net::NetError;
+    use serde::Serialize;
+    use url::Url;
+
+    use crate::v1::send::*;
+
+    /// A response of `status` carrying `headers` and `body`.
+    fn response(status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
+        HttpResponse {
+            status: HttpStatusCode(status),
+            version: "HTTP/1.1".into(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_lowercase(), String::from(*value)))
+                .collect(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn api_error_envelope_is_surfaced() {
+        let body = r#"{ "error": { "code": "ErrorItemNotFound", "message": "The folder does not exist." } }"#;
+
+        let err = MsgraphApiError::of("GET", &response(404, &[], body));
+
+        assert_eq!(err.status, 404);
+        assert_eq!(err.code, "ErrorItemNotFound");
+        assert_eq!(err.message, "The folder does not exist.");
+    }
+
+    #[test]
+    fn an_api_error_carries_what_its_headers_ask() {
+        let body = r#"{ "error": { "code": "TooManyRequests", "message": "Slow down.",
+            "innerError": { "request-id": "from-the-body", "date": "2026-11-13T10:00:00" } } }"#;
+        let headers = [("Retry-After", "17"), ("request-id", "9f1c2d3e")];
+        let throttled = response(429, &headers, body);
+
+        let err = MsgraphSendError::from(MsgraphApiError::of("GET", &throttled));
+
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(17)));
+        assert!(err.is_throttled());
+        let api = err.api().unwrap();
+        assert_eq!(api.method, "GET");
+        assert_eq!(api.request_id.as_deref(), Some("9f1c2d3e"));
+
+        let challenge = r#"Bearer realm="", error="insufficient_claims", claims="eyJhY2Nlc3M""#;
+        let headers = [
+            ("WWW-Authenticate", challenge),
+            ("Retry-After", "Wed, 21 Oct 2026 07:28:00 GMT"),
+        ];
+        let unauthorized = response(401, &headers, body);
+
+        let err = MsgraphSendError::from(MsgraphApiError::of("GET", &unauthorized));
+
+        let api = err.api().unwrap();
+        assert_eq!(api.www_authenticate.as_deref(), Some(challenge));
+        assert_eq!(api.request_id.as_deref(), Some("from-the-body"));
+        assert_eq!(api.retry_after, None);
+        assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn parse_api_error_falls_back_on_missing_message_and_non_json() {
+        let (status, code, message) =
+            parse_api_error(404, br#"{ "error": { "code": "ErrorItemNotFound" } }"#);
+        assert_eq!(status, 404);
+        assert_eq!(code, "ErrorItemNotFound");
+        assert_eq!(message, "unknown Microsoft Graph API error");
+
+        let (status, code, message) = parse_api_error(502, b"upstream failure");
+        assert_eq!(status, 502);
+        assert_eq!(code, "unknown");
+        assert_eq!(message, "upstream failure");
+    }
+
+    #[test]
+    fn a_server_error_is_retryable_only_where_a_repeat_is_safe() {
+        let body = r#"{ "error": { "code": "ServiceUnavailable", "message": "Try later." } }"#;
+        let unavailable = response(503, &[], body);
+
+        let err = MsgraphApiError::of("POST", &unavailable);
+        assert!(!err.is_retryable(), "a mail may have left: {err}");
+
+        let err = MsgraphApiError::of("GET", &unavailable);
+        assert!(err.is_retryable(), "{err}");
+
+        let err = MsgraphApiError::of("DELETE", &unavailable);
+        assert!(!err.is_retryable(), "a delete may have landed: {err}");
+
+        let throttled = response(429, &[], body);
+        let err = MsgraphApiError::of("POST", &throttled);
+        assert!(
+            err.is_retryable(),
+            "a throttled request was not taken: {err}"
+        );
+    }
+
+    /// A request refused before any byte of it was sent, as io-http's
+    /// layer refuses it, is no failure of the exchange.
+    #[test]
+    fn http_send_error_is_none_for_a_refusal() {
+        let scheme = HttpSendError::UrlUnsupportedScheme("ftp".into());
+        let method = HttpRequestError::InvalidMethod("GE T".into());
+        let head = HttpSendError::Send(Http11SendError::InvalidRequest(method));
+
+        for refusal in [scheme, head] {
+            let err = MsgraphSendError::from(refusal);
+            assert!(err.http_send_error().is_none(), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_segment_keeps_a_graph_id_and_encodes_separators() {
+        let id = "AAMkAGI2T-_x=";
+        assert_eq!(path_segment(id).unwrap(), id);
+        assert_eq!(path_segment("A/B?c#d e%").unwrap(), "A%2FB%3Fc%23d%20e%25");
+        assert_eq!(path_segment("Envoyés").unwrap(), "Envoy%C3%A9s");
+        assert_eq!(
+            user_path("a b@example.org").unwrap(),
+            "users/a%20b@example.org"
+        );
+        assert_eq!(user_path("me").unwrap(), "me");
+    }
+
+    #[test]
+    fn a_path_segment_refuses_what_url_resolution_drops() {
+        for raw in ["", ".", "..", ".\t.", "a\nb"] {
+            let err = path_segment(raw).unwrap_err();
+            assert!(matches!(err, MsgraphSendError::InvalidRequest(_)));
+
+            let err = user_path(raw).unwrap_err();
+            assert!(matches!(err, MsgraphSendError::InvalidRequest(_)));
+        }
+    }
+
+    #[test]
+    fn a_parameter_the_serializer_refuses_fails_the_call() {
+        #[derive(Serialize)]
+        struct Nested {
+            top: u32,
+        }
+
+        #[derive(Serialize)]
+        struct Params {
+            #[serde(rename = "$top")]
+            top: Option<u32>,
+            nested: Nested,
+        }
+
+        let build = |params: &Params| -> Result<Url, MsgraphSendError> {
+            let mut url = Url::parse(MSGRAPH_API_BASE)?.join("me/mailFolders")?;
+            url.query_pairs_mut()
+                .extend_pairs(http_query_serialize(params)?);
+
+            Ok(url)
+        };
+
+        let params = Params {
+            top: Some(10),
+            nested: Nested { top: 1 },
+        };
+        let err = build(&params).unwrap_err();
+        let cause = HttpQuerySerializeError::UnsupportedShape;
+
+        assert!(
+            matches!(err, MsgraphSendError::InvalidRequest(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("Invalid Microsoft Graph request: {cause}")
+        );
+        assert!(err.source().is_none());
+    }
+
+    /// No error message repeats the message of an error of its source
+    /// chain: each level says its own part once, and a caller walking
+    /// `source()` prints the whole cause.
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let json = || serde_json::from_str::<u8>("x").unwrap_err();
+        let lost = || HttpSendError::Connect(NetError::Eof);
+        let url = || Url::parse("no url").unwrap_err();
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(MsgraphSendError::Send(lost())),
+            Box::new(MsgraphSendError::SerializeRequest(json())),
+            Box::new(MsgraphSendError::ParseResponse(json())),
+            Box::new(MsgraphSendError::ParseUrl(url())),
+        ];
+
+        for err in errors {
+            let top = err.to_string();
+            let mut cur = err.source();
+
+            while let Some(source) = cur {
+                assert!(
+                    !top.contains(&source.to_string()),
+                    "{top:?} repeats {source}"
+                );
+                cur = source.source();
+            }
+        }
+    }
+}

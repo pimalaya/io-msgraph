@@ -49,6 +49,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use io_free::{app, run::Run};
 use io_http::{client::HttpRun, layer::HttpLayer, rfc9110::request::HttpRequest};
 use io_msgraph::v1::{
     client::{MsgraphRun, MsgraphSession},
@@ -58,7 +59,11 @@ use io_msgraph::v1::{
         users::{
             calendars::MsgraphCalendar,
             contact_folders::MsgraphContactFolder,
-            contacts::{MsgraphContact, list::MsgraphContactListParams},
+            contacts::{
+                MsgraphContact,
+                delta::{msgraph_contact_delta, msgraph_contact_delta_from_link},
+                list::MsgraphContactListParams,
+            },
             events::{
                 MsgraphDateTimeTimeZone, MsgraphDayOfWeek, MsgraphEvent, MsgraphEventType,
                 MsgraphPatternedRecurrence, MsgraphRecurrencePattern, MsgraphRecurrencePatternType,
@@ -67,11 +72,16 @@ use io_msgraph::v1::{
             mail_folders::MsgraphMailFolder,
             messages::{
                 MsgraphBodyType, MsgraphEmailAddress, MsgraphImportance, MsgraphItemBody,
-                MsgraphMessage, MsgraphRecipient, list::MsgraphMessageListParams,
+                MsgraphMessage, MsgraphRecipient,
+                delta::{msgraph_message_delta, msgraph_message_delta_from_link},
+                list::MsgraphMessageListParams,
             },
             todo::{
                 lists::{MsgraphTodoList, MsgraphTodoWellknownListName},
-                tasks::{MsgraphLinkedResource, MsgraphTodoTask, MsgraphTodoTaskStatus},
+                tasks::{
+                    MsgraphLinkedResource, MsgraphTodoTask, MsgraphTodoTaskStatus,
+                    list::MsgraphTodoTaskListParams,
+                },
             },
         },
     },
@@ -80,7 +90,7 @@ use io_net_std::view::NetView;
 use secrecy::SecretString;
 use url::{Url, form_urlencoded};
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
 }
@@ -857,7 +867,6 @@ fn ical_series_with_its_instances() {
 #[test]
 #[ignore = "requires Graph credentials and --ignored"]
 fn ical_instance_windows() {
-    use io_free::run::Run;
     use io_msgraph::v1::{
         page::msgraph_page_get, rest::users::events::ical::MSGRAPH_INSTANCES_MAX_YEARS,
     };
@@ -1311,6 +1320,17 @@ fn mail_folders(client: &mut Live, folder_id: &str, name: &str) {
         2,
         "the child and the grandchild's copy: {children:?}"
     );
+
+    let purged = mail_folder_nest(client, &format!("{name} purged"), folder_id);
+    client
+        .app
+        .msgraph_mail_folder_permanent_delete(&mut client.session, &purged)
+        .expect("mail folder permanent delete");
+    let err = client
+        .app
+        .msgraph_mail_folder_get(&mut client.session, &purged)
+        .expect_err("a mail folder permanently deleted is gone");
+    assert_eq!(err.status(), Some(404), "{err}");
 }
 
 /// Creates a mail folder under `parent`, returning its id.
@@ -1436,6 +1456,20 @@ fn messages(client: &mut Live, folder_id: &str, name: &str, address: &str) {
         .response;
     assert_eq!(imported.subject.as_deref(), Some(mime_subject.as_str()));
 
+    let select = Some("id,internetMessageHeaders");
+    let headers = client
+        .app
+        .msgraph_message_get(&mut client.session, &imported.id, select, None)
+        .expect("message get with its headers")
+        .response
+        .internet_message_headers;
+    assert!(
+        headers
+            .iter()
+            .any(|header| header.name == "Subject" && header.value == mime_subject),
+        "the MIME import keeps its headers: {headers:?}"
+    );
+
     let copy = client
         .app
         .msgraph_message_copy(&mut client.session, &message.id, folder_id)
@@ -1477,18 +1511,42 @@ fn messages(client: &mut Live, folder_id: &str, name: &str, address: &str) {
 
 /// One delta round over the test folder, then a change caught by the
 /// next round from its delta link.
+///
+/// The round asks pages of one message (`Prefer: odata.maxpagesize=1`)
+/// over the two the folder holds, so it follows a next link; the message
+/// deleted afterwards comes back as a removal row.
 fn message_delta(client: &mut Live, folder_id: &str, name: &str) {
-    let mut page = client
+    let first = client
         .app
-        .msgraph_message_delta(&mut client.session, Some(folder_id), None)
-        .expect("messages delta")
-        .response;
+        .run(|io| {
+            client.session.run(io, async move |http, auth, user| {
+                msgraph_message_delta(http, auth, user, Some(folder_id), None, Some(1)).await
+            })
+        })
+        .expect("messages delta");
+    let applied = first
+        .headers
+        .iter()
+        .find(|(name, _)| name == "preference-applied");
+    assert!(
+        applied.is_some_and(|(_, value)| value.contains("odata.maxpagesize=1")),
+        "Graph says the page size applied: {:?}",
+        first.headers
+    );
+    let mut page = first.response;
+    assert!(page.value.len() <= 1, "a page holds the size asked");
+
     while let Some(next) = page.next_link.clone() {
         page = client
             .app
-            .msgraph_message_delta_from_link(&mut client.session, &next)
+            .run(|io| {
+                client.session.run(io, async move |http, auth, _| {
+                    msgraph_message_delta_from_link(http, auth, &next, Some(1)).await
+                })
+            })
             .expect("messages delta page")
             .response;
+        assert!(page.value.len() <= 1, "a next page holds the size asked");
     }
     let delta_link = page.delta_link.expect("a delta round ends on a delta link");
 
@@ -1506,15 +1564,34 @@ fn message_delta(client: &mut Live, folder_id: &str, name: &str) {
         .expect("message create for delta")
         .response;
 
+    let mut next_round = None;
     eventually("the delta lists the new message", || {
         let page = client
             .app
             .msgraph_message_delta_from_link(&mut client.session, &delta_link)
             .expect("messages delta from link")
             .response;
+        next_round = page.delta_link.clone();
         page.value
             .iter()
             .any(|delta| delta.message.id == created.id)
+    });
+
+    client
+        .app
+        .msgraph_message_delete(&mut client.session, &created.id)
+        .expect("message delete for delta");
+    let next_round = next_round.expect("the round ends on a delta link");
+
+    eventually("the delta lists the removal", || {
+        let page = client
+            .app
+            .msgraph_message_delta_from_link(&mut client.session, &next_round)
+            .expect("messages delta after the removal")
+            .response;
+        page.value
+            .iter()
+            .any(|delta| delta.message.id == created.id && delta.removed.is_some())
     });
 }
 
@@ -1546,9 +1623,33 @@ fn errors_and_batch(client: &mut Live, folder_id: &str, name: &str, address: &st
         Err(err) => {
             assert_eq!(err.status(), Some(404), "a deleted message is gone: {err}");
             assert!(!err.is_retryable(), "a 404 is no transient failure");
+            let request_id = err.api().and_then(|api| api.request_id.as_deref());
+            assert!(request_id.is_some(), "Graph names the request: {err:?}");
         }
         other => panic!("a deleted message should answer 404, got {other:?}"),
     }
+
+    let purged = client
+        .app
+        .msgraph_message_create(
+            &mut client.session,
+            Some(folder_id),
+            &MsgraphMessage {
+                subject: Some(format!("{name} purged")),
+                ..Default::default()
+            },
+        )
+        .expect("message create for the permanent delete")
+        .response;
+    client
+        .app
+        .msgraph_message_permanent_delete(&mut client.session, &purged.id)
+        .expect("message permanent delete");
+    let err = client
+        .app
+        .msgraph_message_get(&mut client.session, &purged.id, None, None)
+        .expect_err("a message permanently deleted is gone");
+    assert_eq!(err.status(), Some(404), "{err}");
 
     let requests = [
         MsgraphBatchRequest {
@@ -1723,6 +1824,17 @@ fn contact_folders(client: &mut Live, folder_id: &str, name: &str) {
         .expect("contact child folders list")
         .response;
     assert!(children.value.is_empty(), "a fresh folder has no child");
+
+    let purged = contact_folder_create(client, &format!("{name} purged"));
+    client
+        .app
+        .msgraph_contact_folder_permanent_delete(&mut client.session, &purged)
+        .expect("contact folder permanent delete");
+    let err = client
+        .app
+        .msgraph_contact_folder_get(&mut client.session, &purged)
+        .expect_err("a contact folder permanently deleted is gone");
+    assert_eq!(err.status(), Some(404), "{err}");
 }
 
 /// Contact create, get, patch, list and delete inside the test folder.
@@ -1797,18 +1909,32 @@ fn contact_crud(client: &mut Live, folder_id: &str, name: &str) {
 
 /// One delta round over the test folder, then a create caught by the
 /// next round from its delta link.
+///
+/// The first round asks pages of one contact, the size every next page
+/// of the round keeps.
 fn contact_delta(client: &mut Live, folder_id: &str, name: &str) {
     let mut page = client
         .app
-        .msgraph_contact_delta(&mut client.session, Some(folder_id), None)
+        .run(|io| {
+            client.session.run(io, async move |http, auth, user| {
+                msgraph_contact_delta(http, auth, user, Some(folder_id), None, Some(1)).await
+            })
+        })
         .expect("contacts delta")
         .response;
+    assert!(page.value.len() <= 1, "a page holds the size asked");
+
     while let Some(next) = page.next_link.clone() {
         page = client
             .app
-            .msgraph_contact_delta_from_link(&mut client.session, &next)
+            .run(|io| {
+                client.session.run(io, async move |http, auth, _| {
+                    msgraph_contact_delta_from_link(http, auth, &next, Some(1)).await
+                })
+            })
             .expect("contacts delta page")
             .response;
+        assert!(page.value.len() <= 1, "a next page holds the size asked");
     }
     let delta_link = page.delta_link.expect("a delta round ends on a delta link");
 
@@ -1825,15 +1951,34 @@ fn contact_delta(client: &mut Live, folder_id: &str, name: &str) {
         .expect("contact create for delta")
         .response;
 
+    let mut next_round = None;
     eventually("the delta lists the new contact", || {
         let page = client
             .app
             .msgraph_contact_delta_from_link(&mut client.session, &delta_link)
             .expect("contacts delta from link")
             .response;
+        next_round = page.delta_link.clone();
         page.value
             .iter()
             .any(|delta| delta.contact.id == created.id)
+    });
+
+    client
+        .app
+        .msgraph_contact_delete(&mut client.session, &created.id)
+        .expect("contact delete for delta");
+    let next_round = next_round.expect("the round ends on a delta link");
+
+    eventually("the delta lists the removal", || {
+        let page = client
+            .app
+            .msgraph_contact_delta_from_link(&mut client.session, &next_round)
+            .expect("contacts delta after the removal")
+            .response;
+        page.value
+            .iter()
+            .any(|delta| delta.contact.id == created.id && delta.removed.is_some())
     });
 }
 
@@ -1885,6 +2030,17 @@ fn calendar_metadata(client: &mut Live, calendar_id: &str, name: &str) {
         .expect("calendars list")
         .response;
     assert!(listed.value.iter().any(|c| c.id == calendar_id));
+
+    let purged = calendar_create(client, &format!("{name} purged"));
+    client
+        .app
+        .msgraph_calendar_permanent_delete(&mut client.session, &purged)
+        .expect("calendar permanent delete");
+    let err = client
+        .app
+        .msgraph_calendar_get(&mut client.session, &purged)
+        .expect_err("a calendar permanently deleted is gone");
+    assert_eq!(err.status(), Some(404), "{err}");
 }
 
 /// A lone event: create, get, patch, then found by the listing and the
@@ -2332,12 +2488,49 @@ fn todo_task_crud(client: &mut Live, list_id: &str, name: &str) {
     );
     assert_ne!(updated.etag, created.etag, "an edit moves the etag");
 
-    let listed = client
+    let second = client
         .app
-        .msgraph_todo_task_list(&mut client.session, list_id, &Default::default())
+        .msgraph_todo_task_create(
+            &mut client.session,
+            list_id,
+            &MsgraphTodoTask {
+                title: MsgraphField::Set(format!("{title} second")),
+                ..Default::default()
+            },
+        )
+        .expect("todo task create for the listing")
+        .response;
+
+    let params = MsgraphTodoTaskListParams {
+        top: Some(1),
+        ..Default::default()
+    };
+    let mut listed = client
+        .app
+        .msgraph_todo_task_list(&mut client.session, list_id, &params)
         .expect("todo tasks list")
         .response;
-    assert!(listed.value.iter().any(|task| task.id == created.id));
+    let mut ids: Vec<String> = listed.value.iter().map(|task| task.id.clone()).collect();
+    let mut pages = 1;
+    while let Some(next) = listed.next_link.take() {
+        listed = client
+            .app
+            .msgraph_todo_task_list_from_link(&mut client.session, &next)
+            .expect("todo tasks list page")
+            .response;
+        ids.extend(listed.value.iter().map(|task| task.id.clone()));
+        pages += 1;
+    }
+    assert!(pages >= 2, "pages of one task follow their next link");
+    assert!(
+        ids.contains(&created.id) && ids.contains(&second.id),
+        "{ids:?}"
+    );
+
+    client
+        .app
+        .msgraph_todo_task_delete(&mut client.session, list_id, &second.id)
+        .expect("todo task delete for the listing");
 
     let items = client
         .app

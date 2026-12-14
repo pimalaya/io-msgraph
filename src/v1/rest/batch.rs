@@ -276,3 +276,56 @@ pub async fn msgraph_batch<V: Yields<HttpSend>>(
     trace!("out: {out:?}");
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use crate::v1::{rest::batch::MsgraphBatchResponses, send::MsgraphSendError};
+
+    #[test]
+    fn batch_response_decodes_base64_bodies_and_retry_after() {
+        let body = r#"{
+            "responses": [
+                { "id": "1", "status": 200, "headers": { "Content-Type": "message/rfc822" }, "body": "U3ViamVjdDogSGkNCg0KSGVsbG8=" },
+                { "id": "2", "status": 204, "body": null },
+                { "id": "3", "status": 200, "body": "not base64!" },
+                { "id": "4", "status": 200, "body": { "id": "AAA" } },
+                { "id": "5", "status": 429, "headers": { "Retry-After": "7" }, "body": { "error": { "code": "TooManyRequests", "message": "Throttled" } } },
+                { "id": "6", "status": 503, "headers": { "retry-after": "Wed, 21 Oct 2026 07:28:00 GMT" } },
+                { "id": "7", "status": 200, "body": "U3ViamVjdDogSGkNCg0K\r\nSGVsbG8" },
+                { "id": "8", "status": 200, "body": "U3ViamVjdDogSGkNCg0K*SGVsbG8=" }
+            ]
+        }"#;
+
+        let responses: MsgraphBatchResponses = serde_json::from_str(body).unwrap();
+        let mut responses = responses.responses.into_iter();
+        let mut next = || responses.next().unwrap();
+
+        assert_eq!(next().bytes().unwrap(), b"Subject: Hi\r\n\r\nHello");
+        assert!(next().bytes().unwrap().is_empty());
+        assert!(matches!(
+            next().bytes(),
+            Err(MsgraphSendError::ParseResponse(_))
+        ));
+        assert!(matches!(
+            next().bytes(),
+            Err(MsgraphSendError::ParseResponse(_))
+        ));
+
+        let throttled = next();
+        assert_eq!(throttled.retry_after(), Some(7));
+        let err = throttled.bytes().unwrap_err();
+        assert_eq!(err.status(), Some(429));
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(7)));
+        assert!(err.is_retryable());
+
+        assert_eq!(next().retry_after(), None);
+
+        assert_eq!(next().bytes().unwrap(), b"Subject: Hi\r\n\r\nHello");
+        assert!(matches!(
+            next().bytes(),
+            Err(MsgraphSendError::ParseResponse(_))
+        ));
+    }
+}

@@ -55,10 +55,11 @@ Microsoft Graph is a single API spanning many domains; io-msgraph covers it incr
 An application declares its catalogue once with io-free's `app!`, then calls the commands of `MsgraphRun` on it, lending each a `MsgraphSession` that holds the credential, the mailbox owner and the connections kept from command to command:
 
 ```rust,ignore
+use io_free::app;
 use io_msgraph::v1::client::{MsgraphRun, MsgraphSession};
 use secrecy::SecretString;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
 }

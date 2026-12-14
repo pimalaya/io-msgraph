@@ -17,7 +17,7 @@ This repository follows [Cairn](https://github.com/pimalaya/cairn): a living spe
 
 ## End-to-end tests
 
-Besides the offline suite (every coroutine runs against scripted in-memory HTTP responses, no network nor OAuth token required), two ignored end-to-end tests run the full client against the live Microsoft Graph API: one for the mail surface, one for the contacts surface. They need an OAuth 2.0 access token with mail read, write and send scopes plus Contacts.ReadWrite in the environment; MSGRAPH_USER_ID is optional and defaults to the signed-in user:
+Tests come on two levels. Unit tests live in src/, in the test module of the file they test (serde, projections, errors, pure functions); coroutines are driven by hand in tests/coroutines.rs and tests/client.rs, each request answered in process, no network nor OAuth token required. The integration suite, tests/msgraph.rs, holds 13 ignored tests (5 without the `ical` and `vcard` features) running the commands against the live Microsoft Graph API; the `msgraph-tests` CI job runs it with an app-only token (MSGRAPH_TENANT_ID, MSGRAPH_CLIENT_ID, MSGRAPH_CLIENT_SECRET). By hand, a delegated OAuth 2.0 access token with mail read, write and send, Contacts.ReadWrite, Calendars.ReadWrite and Tasks.ReadWrite scopes does too; MSGRAPH_USER_ID is optional:
 
 ```sh
 MSGRAPH_ACCESS_TOKEN="<token>" cargo test --test msgraph -- --include-ignored

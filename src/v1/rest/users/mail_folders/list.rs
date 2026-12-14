@@ -67,3 +67,26 @@ pub async fn msgraph_mail_folder_list<V: Yields<HttpSend>>(
     trace!("out: {out:?}");
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+
+    use io_http::rfc3986::query::http_query_serialize;
+
+    use crate::v1::rest::users::mail_folders::list::MsgraphMailFolderListParams;
+
+    #[test]
+    fn query_pairs_rename_to_odata_options() {
+        let params = MsgraphMailFolderListParams {
+            top: Some(10),
+            include_hidden_folders: Some(true),
+            ..Default::default()
+        };
+
+        let pairs = http_query_serialize(&params).unwrap();
+        assert!(pairs.contains(&(String::from("$top"), String::from("10"))));
+        assert!(pairs.contains(&(String::from("includeHiddenFolders"), String::from("true"))));
+        assert_eq!(pairs.len(), 2);
+    }
+}
