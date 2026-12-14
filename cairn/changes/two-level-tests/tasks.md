@@ -24,7 +24,7 @@ change: two-level-tests
 - [x] Gap 1: `mail_folders`, `contact_folders`, `calendar_metadata` and `errors_and_batch` permanently delete a throwaway item and assert the 404 that follows (compiled only)
 - [ ] Gap 2: soft deletes (Q8)
 - [x] Gap 3: `message_delta` and `contact_delta` delete their item and wait for the removal row; events left (no event delta step in the live suite yet)
-- [x] Gap 4: the message and contact delta rounds ask pages of one (`max_page_size: Some(1)`) and assert the page size; the first message round asserts `Preference-Applied` from the output headers; event delta and `msgraph_page_get` with a size left
+- [x] Gap 4: the message and contact delta rounds ask pages of one (`max_page_size: Some(1)`) and assert the page size; Graph sends no `Preference-Applied` header on a message delta (CI run 49382703775, 2026-12-14), so only the page length is asserted; event delta and `msgraph_page_get` with a size left
 - [x] Gap 5: `msgraph_message_get` with `$select` reads the `internetMessageHeaders` of the MIME import; `$expand` of a single-value extended property and the list with options left
 - [x] Gap 6: `todo_crud` lists with `top: Some(1)` over two tasks and follows `msgraph_todo_task_list_from_link`
 - [ ] Gap 7: live async `account` (blocked on the family's async net host)

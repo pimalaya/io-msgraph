@@ -1524,15 +1524,6 @@ fn message_delta(client: &mut Live, folder_id: &str, name: &str) {
             })
         })
         .expect("messages delta");
-    let applied = first
-        .headers
-        .iter()
-        .find(|(name, _)| name == "preference-applied");
-    assert!(
-        applied.is_some_and(|(_, value)| value.contains("odata.maxpagesize=1")),
-        "Graph says the page size applied: {:?}",
-        first.headers
-    );
     let mut page = first.response;
     assert!(page.value.len() <= 1, "a page holds the size asked");
 
