@@ -158,17 +158,18 @@ impl MsgraphPimBackend {
         Ok(self.session.insert(session))
     }
 
-    /// The folders under `parent`, the top when `None`, the hidden ones
-    /// with `hidden`, every page read.
+    /// The folders under `parent`, the top when `None`, every page read;
+    /// with `namesake`, the hidden ones too, and the pages only up to the
+    /// first holding a folder of that name.
     async fn children<V: NetIo + Yields<ProcessExec>>(
         &mut self,
         io: Io<V>,
         parent: Option<&str>,
-        hidden: bool,
+        namesake: Option<&str>,
     ) -> Result<Vec<MsgraphMailFolder>> {
         let params = MsgraphMailFolderListParams {
             top: Some(FOLDERS_TOP),
-            include_hidden_folders: hidden.then_some(true),
+            include_hidden_folders: namesake.map(|_| true),
             ..Default::default()
         };
         let session = self.session(io).await?;
@@ -181,6 +182,11 @@ impl MsgraphPimBackend {
 
         loop {
             folders.append(&mut page.value);
+
+            let held = |name| folders.iter().any(|folder| folder.display_name == name);
+            if namesake.is_some_and(held) {
+                return Ok(folders);
+            }
 
             let Some(next) = page.next_link else {
                 return Ok(folders);
@@ -198,7 +204,7 @@ impl MsgraphPimBackend {
         io: Io<V>,
         path: Option<&str>,
     ) -> Result<Vec<(String, MsgraphMailFolder)>> {
-        let top = self.children(io, None, false).await?.into_iter().rev();
+        let top = self.children(io, None, None).await?.into_iter().rev();
         let mut stack = Vec::from_iter(top.map(|folder| (String::new(), folder)));
         let mut folders = Vec::new();
 
@@ -215,7 +221,7 @@ impl MsgraphPimBackend {
             }
 
             if nested {
-                let children = self.children(io, Some(&id), false).await?.into_iter().rev();
+                let children = self.children(io, Some(&id), None).await?.into_iter().rev();
                 stack.extend(children.map(|child| (prefix.clone(), child)));
             }
         }
@@ -382,7 +388,7 @@ impl MsgraphPimBackend {
             }
 
             match response.parse::<MsgraphMailFolder>() {
-                Ok(folder) => roles.push((folder.id, *role)),
+                Ok(folder) => roles.push((folder.id, role.clone())),
                 Err(err) => {
                     let text = format!("Cannot resolve the well-known folder `{name}`");
                     return Err(context(text, err));
@@ -512,7 +518,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMailboxList<V> for MsgraphPimBa
             false => self.batch(io, requests).await?,
         };
         let mailboxes = folders.into_iter().map(|(name, folder)| PimMailbox {
-            role: roles.iter().find(|r| r.0 == folder.id).map(|r| r.1),
+            role: roles.iter().find(|r| r.0 == folder.id).map(|r| r.1.clone()),
             total: (counts && folder.total_item_count == Some(0)).then_some(0),
             unread: folder.unread_item_count.filter(|_| counts),
             id: folder.id,
@@ -569,7 +575,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeList<V> for MsgraphPimBackend {
         let folder = self.resolve(io, mailbox).await?;
         let (top, skip) = match size {
             Some(size) => {
-                let skip = (page.max(1) - 1).saturating_mul(size);
+                let skip = (page.max(1) - 1).wrapping_mul(size);
                 (size.saturating_add(1).min(MESSAGES_MAX_TOP), Some(skip))
             }
             None => (MESSAGES_MAX_TOP, None),
@@ -634,7 +640,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for MsgraphPimBackend {
             None => None,
         };
         if let Some(parent) = parent.as_deref() {
-            let children = self.children(io, Some(parent), true).await?;
+            let children = self.children(io, Some(parent), Some(name)).await?;
             if children.iter().any(|folder| folder.display_name == name) {
                 let mut err = pim_mailbox_duplicate(name, None);
                 err.sources
@@ -794,7 +800,7 @@ impl<V> PimMessageAdd<V> for MsgraphPimBackend {
         match self.sent.take().is_some_and(|sent| sent == message) {
             true => Ok(None),
             false => Err(PimError::new(
-                PimErrorCode::Unsupported,
+                PimErrorCode::Backend,
                 "Microsoft Graph does not support adding messages",
             )),
         }
