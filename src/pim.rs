@@ -3,8 +3,9 @@
 //! Microsoft Graph as a backend of io-pim's contract:
 //! [`MsgraphPimBackend`] lists the mail folders as mailboxes and the
 //! envelopes of one, sends a message and files its copy, writes the flags
-//! of messages, over the session it keeps between calls, its token
-//! resolved through io-pim's secret when the session opens.
+//! of messages, copies, moves and deletes them, over the session it keeps
+//! between calls, its token resolved through io-pim's secret when the
+//! session opens.
 
 use core::{error::Error, time::Duration};
 
@@ -28,14 +29,17 @@ use io_pim::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate,
         },
-        message::{PimMessageAdd, PimSubmit, pim_message_missing},
+        message::{
+            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
+            PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
+        },
     },
     secret::PimSecret,
 };
 use io_process::ProcessExec;
 use io_time::{TimeAsk, TimeIo};
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::v1::{
     client::MsgraphSession,
@@ -385,6 +389,90 @@ impl MsgraphPimBackend {
 
         Ok(roles)
     }
+
+    /// The messages of `ids` the folder of id `folder` holds, each once in
+    /// the order given, with its URL, as a batched get of their
+    /// `parentFolderId` tells, Graph ids naming messages account-wide;
+    /// beside the error of each other one.
+    #[allow(clippy::type_complexity)]
+    async fn found<'a, V: NetIo + Yields<ProcessExec> + TimeIo>(
+        &mut self,
+        io: Io<V>,
+        folder: &str,
+        ids: &[&'a str],
+    ) -> Result<(Vec<(&'a str, String)>, Vec<(Option<String>, PimError)>)> {
+        let user = user_path(&self.config.user_id).map_err(failed)?;
+        let (mut asked, mut errors) = (Vec::<(&str, String)>::new(), Vec::new());
+
+        for id in ids {
+            if asked.iter().any(|(seen, _)| seen == id) {
+                continue;
+            }
+            match path_segment(id) {
+                Ok(segment) => asked.push((*id, format!("/{user}/messages/{segment}"))),
+                Err(_) => errors.push(pim_message_missing(id)),
+            }
+        }
+
+        let gets = asked.iter().enumerate().map(|(index, (_, url))| {
+            let url = format!("{url}?$select=id,parentFolderId");
+            request(index, "GET", url)
+        });
+        let answers = self.batch(io, gets.collect()).await?;
+        let len = asked.len();
+        let mut found = Vec::new();
+
+        for ((id, url), answer) in asked.into_iter().zip(answered(answers, len)) {
+            match part(id, answer).map(MsgraphBatchResponse::parse::<MsgraphMessage>) {
+                Ok(Ok(message)) if message.parent_folder_id.as_deref() == Some(folder) => {
+                    found.push((id, url))
+                }
+                Ok(Ok(_)) => errors.push(pim_message_missing(id)),
+                Ok(Err(err)) => {
+                    let code = PimErrorCode::MessageUnreadable;
+                    let err = PimError::new(code, err).wrap(code, "Cannot parse the Graph message");
+                    errors.push((Some(id.to_string()), err));
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+
+        Ok((found, errors))
+    }
+
+    /// One batched `method` call per message `found`, at its URL followed
+    /// by `suffix`, with `body` as JSON when given: how many succeeded,
+    /// beside `errors` then the error of each other one.
+    async fn write<V: NetIo + Yields<ProcessExec> + TimeIo>(
+        &mut self,
+        io: Io<V>,
+        found: Vec<(&str, String)>,
+        mut errors: Vec<(Option<String>, PimError)>,
+        method: &str,
+        suffix: &str,
+        body: Option<Value>,
+    ) -> Result<PimMessagesDone> {
+        let json = BTreeMap::from([("Content-Type".into(), "application/json".into())]);
+        let calls = found.iter().enumerate().map(|(index, (_, url))| {
+            let headers = body.as_ref().map(|_| json.clone()).unwrap_or_default();
+            MsgraphBatchRequest {
+                headers,
+                body: body.clone(),
+                ..request(index, method, format!("{url}{suffix}"))
+            }
+        });
+        let answers = self.batch(io, calls.collect()).await?;
+        let mut count = 0;
+
+        for ((id, _), answer) in found.iter().zip(answered(answers, found.len())) {
+            match part(id, answer) {
+                Ok(_) => count += 1,
+                Err(err) => errors.push(err),
+            }
+        }
+
+        Ok(PimMessagesDone { count, errors })
+    }
 }
 
 impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMailboxList<V> for MsgraphPimBackend {
@@ -663,11 +751,10 @@ impl<V> PimMessageAdd<V> for MsgraphPimBackend {
 }
 
 impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimFlagWrite<V> for MsgraphPimBackend {
-    /// Patches the [`patch`] of `flags` on the messages of `ids` in the
-    /// folder, resolved as listed, as a batched get of their
-    /// `parentFolderId` tells, Graph ids naming messages account-wide; one
-    /// batched `PATCH` each, none for an empty patch. A message Graph
-    /// could not answer is an item error.
+    /// Patches the [`patch`] of `flags` on the messages of `ids` the folder,
+    /// resolved as listed, holds, as [`MsgraphPimBackend::found`] finds
+    /// them; one batched `PATCH` each, none for an empty patch. A message
+    /// Graph could not answer is an item error.
     async fn flag_write(
         &mut self,
         io: Io<V>,
@@ -677,43 +764,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimFlagWrite<V> for MsgraphPimBack
         op: PimFlagOp,
     ) -> Result<PimFlagged> {
         let folder = self.resolve(io, mailbox).await?;
-        let user = user_path(&self.config.user_id).map_err(failed)?;
-        let (mut asked, mut errors) = (Vec::new(), Vec::new());
-
-        for id in ids {
-            match path_segment(id) {
-                Ok(segment) => asked.push((*id, format!("/{user}/messages/{segment}"))),
-                Err(_) => errors.push(pim_message_missing(id)),
-            }
-        }
-
-        let request = |index: usize, method: &str, url| MsgraphBatchRequest {
-            id: index.to_string(),
-            method: method.to_string(),
-            url,
-            ..Default::default()
-        };
-        let gets = asked.iter().enumerate().map(|(index, (_, url))| {
-            request(index, "GET", format!("{url}?$select=id,parentFolderId"))
-        });
-        let answers = self.batch(io, gets.collect()).await?;
-        let mut found = Vec::new();
-
-        for ((id, url), answer) in asked.into_iter().zip(answered(answers, ids.len())) {
-            match part(id, answer).map(MsgraphBatchResponse::parse::<MsgraphMessage>) {
-                Ok(Ok(message)) if message.parent_folder_id.as_ref() == Some(&folder) => {
-                    found.push((id, url))
-                }
-                Ok(Ok(_)) => errors.push(pim_message_missing(id)),
-                Ok(Err(err)) => {
-                    let code = PimErrorCode::MessageUnreadable;
-                    let err = PimError::new(code, err).wrap(code, "Cannot parse the Graph message");
-                    errors.push((Some(id.to_string()), err));
-                }
-                Err(err) => errors.push(err),
-            }
-        }
-
+        let (found, errors) = self.found(io, &folder, ids).await?;
         let patch = patch(flags, op);
         if patch == MsgraphMessage::default() {
             let count = found.len();
@@ -723,26 +774,86 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimFlagWrite<V> for MsgraphPimBack
         let text = "Cannot serialize the message patch";
         let body = serde_json::to_value(&patch);
         let body = body.map_err(|err| backend(err).wrap(PimErrorCode::Backend, text))?;
-        let json = BTreeMap::from([("Content-Type".into(), "application/json".into())]);
-        let patches = found.iter().enumerate().map(|(index, (_, url))| {
-            let (headers, body) = (json.clone(), Some(body.clone()));
-            MsgraphBatchRequest {
-                headers,
-                body,
-                ..request(index, "PATCH", url.clone())
-            }
-        });
-        let answers = self.batch(io, patches.collect()).await?;
-        let mut count = 0;
+        let done = self
+            .write(io, found, errors, "PATCH", "", Some(body))
+            .await?;
+        let (count, errors) = (done.count, done.errors);
+        Ok(PimFlagged { count, errors })
+    }
+}
 
-        for ((id, _), answer) in found.into_iter().zip(answered(answers, ids.len())) {
-            match part(id, answer) {
-                Ok(_) => count += 1,
-                Err(err) => errors.push(err),
-            }
+impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageCopy<V> for MsgraphPimBackend {
+    /// Copies the messages of `ids` the folder `from` holds, as
+    /// [`MsgraphPimBackend::found`] finds them, into the folder `to`, both
+    /// resolved as listed, one batched `copy` each.
+    async fn message_copy(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let from = self.resolve(io, from).await?;
+        let to = self.resolve(io, to).await?;
+        let (found, errors) = self.found(io, &from, ids).await?;
+        let body = json!({ "destinationId": to });
+        self.write(io, found, errors, "POST", "/copy", Some(body))
+            .await
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageMove<V> for MsgraphPimBackend {
+    /// Moves the messages of `ids` the folder `from` holds, as
+    /// [`MsgraphPimBackend::found`] finds them, into the folder `to`, both
+    /// resolved as listed, one batched `move` each; into `from` itself,
+    /// they stay.
+    async fn message_move(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let from = self.resolve(io, from).await?;
+        let to = self.resolve(io, to).await?;
+        let (found, errors) = self.found(io, &from, ids).await?;
+        if from == to {
+            let count = found.len();
+            return Ok(PimMessagesDone { count, errors });
         }
 
-        Ok(PimFlagged { count, errors })
+        let body = json!({ "destinationId": to });
+        self.write(io, found, errors, "POST", "/move", Some(body))
+            .await
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageTrash<V> for MsgraphPimBackend {
+    /// The well-known Deleted Items folder, `None` when Graph knows none.
+    async fn mailbox_trash(&mut self, io: Io<V>) -> Result<Option<String>> {
+        Ok(self.folder_id(io, "deleteditems").await?.ok())
+    }
+
+    /// The folder `mailbox` names, as listed.
+    async fn mailbox_resolve(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
+        self.resolve(io, mailbox).await
+    }
+
+    /// Deletes for good the messages of `ids` the folder holds, as
+    /// [`MsgraphPimBackend::found`] finds them, one batched `DELETE` each.
+    async fn message_expunge(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDeleted> {
+        let (found, errors) = self.found(io, mailbox, ids).await?;
+        let done = self.write(io, found, errors, "DELETE", "", None).await?;
+        Ok(PimMessagesDeleted {
+            deletion: PimDeletion::Removed,
+            count: done.count,
+            errors: done.errors,
+        })
     }
 }
 
@@ -784,6 +895,16 @@ fn patch(flags: &[PimFlag], op: PimFlagOp) -> MsgraphMessage {
         patch.importance = Some(importance(on));
     }
     patch
+}
+
+/// The batched call `method` at `url`, under the id `index`.
+fn request(index: usize, method: &str, url: String) -> MsgraphBatchRequest {
+    MsgraphBatchRequest {
+        id: index.to_string(),
+        method: method.to_string(),
+        url,
+        ..Default::default()
+    }
 }
 
 /// The answers of a batch in the order of its requests, each answered
