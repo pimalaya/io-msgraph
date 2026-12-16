@@ -2,13 +2,14 @@
 //!
 //! Microsoft Graph as a backend of io-pim's contract:
 //! [`MsgraphPimBackend`] lists the mail folders as mailboxes and the
-//! envelopes of one, sends a message and files its copy, over the session
-//! it keeps between calls, its token resolved through io-pim's secret
-//! when the session opens.
+//! envelopes of one, sends a message and files its copy, writes the flags
+//! of messages, over the session it keeps between calls, its token
+//! resolved through io-pim's secret when the session opens.
 
 use core::{error::Error, time::Duration};
 
 use alloc::{
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -18,16 +19,16 @@ use chrono::DateTime;
 use io_free::{io::Io, vocab::Yields};
 use io_net::NetIo;
 use io_pim::{
-    error::{PimError, PimErrorCode, Result},
+    error::{PimError, PimErrorCode, Result, pim_text_sanitize},
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
-        flag::{PimFlag, PimFlagIana, pim_flags},
+        flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         header::pim_message_id,
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate,
         },
-        message::{PimMessageAdd, PimSubmit},
+        message::{PimMessageAdd, PimSubmit, pim_message_missing},
     },
     secret::PimSecret,
 };
@@ -38,6 +39,7 @@ use serde_json::Value;
 
 use crate::v1::{
     client::MsgraphSession,
+    field::MsgraphField,
     page::{MsgraphPage, msgraph_page_get},
     rest::{
         batch::{MsgraphBatchRequest, MsgraphBatchResponse, msgraph_batch},
@@ -53,7 +55,8 @@ use crate::v1::{
                 update::msgraph_mail_folder_update,
             },
             messages::{
-                MsgraphFlagStatus, MsgraphImportance, MsgraphMessage, MsgraphRecipient,
+                MsgraphFlagStatus, MsgraphFollowupFlag, MsgraphImportance, MsgraphMessage,
+                MsgraphRecipient,
                 list::{MsgraphMessageListParams, msgraph_message_list},
             },
             send_mail::msgraph_mail_send_mime,
@@ -298,9 +301,10 @@ impl MsgraphPimBackend {
         })
     }
 
-    /// Sends `requests` by batches of [`BATCH_SIZE`], a throttled or 5xx
-    /// call sent again after the round's longest `Retry-After` (a second
-    /// by default), up to [`BATCH_RETRIES`] times; the answers in no order.
+    /// Sends `requests` by batches of [`BATCH_SIZE`], a throttled call, or
+    /// a `GET` answered 5xx, sent again after the round's longest
+    /// `Retry-After` (a second by default), up to [`BATCH_RETRIES`] times;
+    /// the answers in no order.
     async fn batch<V: NetIo + Yields<ProcessExec> + TimeIo>(
         &mut self,
         io: Io<V>,
@@ -320,7 +324,9 @@ impl MsgraphPimBackend {
                     let Some(request) = chunk.iter().find(|r| r.id == response.id) else {
                         continue;
                     };
-                    let transient = matches!(response.status, 429 | 500 | 502 | 503 | 504);
+                    let safe = request.method == "GET";
+                    let server = matches!(response.status, 500 | 502 | 503 | 504);
+                    let transient = response.status == 429 || (safe && server);
 
                     if attempt < BATCH_RETRIES && transient {
                         wait = wait.max(response.retry_after().unwrap_or(1));
@@ -654,6 +660,191 @@ impl<V> PimMessageAdd<V> for MsgraphPimBackend {
             )),
         }
     }
+}
+
+impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimFlagWrite<V> for MsgraphPimBackend {
+    /// Patches the [`patch`] of `flags` on the messages of `ids` in the
+    /// folder, resolved as listed, as a batched get of their
+    /// `parentFolderId` tells, Graph ids naming messages account-wide; one
+    /// batched `PATCH` each, none for an empty patch. A message Graph
+    /// could not answer is an item error.
+    async fn flag_write(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+        flags: &[PimFlag],
+        op: PimFlagOp,
+    ) -> Result<PimFlagged> {
+        let folder = self.resolve(io, mailbox).await?;
+        let user = user_path(&self.config.user_id).map_err(failed)?;
+        let (mut asked, mut errors) = (Vec::new(), Vec::new());
+
+        for id in ids {
+            match path_segment(id) {
+                Ok(segment) => asked.push((*id, format!("/{user}/messages/{segment}"))),
+                Err(_) => errors.push(pim_message_missing(id)),
+            }
+        }
+
+        let request = |index: usize, method: &str, url| MsgraphBatchRequest {
+            id: index.to_string(),
+            method: method.to_string(),
+            url,
+            ..Default::default()
+        };
+        let gets = asked.iter().enumerate().map(|(index, (_, url))| {
+            request(index, "GET", format!("{url}?$select=id,parentFolderId"))
+        });
+        let answers = self.batch(io, gets.collect()).await?;
+        let mut found = Vec::new();
+
+        for ((id, url), answer) in asked.into_iter().zip(answered(answers, ids.len())) {
+            match part(id, answer).map(MsgraphBatchResponse::parse::<MsgraphMessage>) {
+                Ok(Ok(message)) if message.parent_folder_id.as_ref() == Some(&folder) => {
+                    found.push((id, url))
+                }
+                Ok(Ok(_)) => errors.push(pim_message_missing(id)),
+                Ok(Err(err)) => {
+                    let code = PimErrorCode::MessageUnreadable;
+                    let err = PimError::new(code, err).wrap(code, "Cannot parse the Graph message");
+                    errors.push((Some(id.to_string()), err));
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+
+        let patch = patch(flags, op);
+        if patch == MsgraphMessage::default() {
+            let count = found.len();
+            return Ok(PimFlagged { count, errors });
+        }
+
+        let text = "Cannot serialize the message patch";
+        let body = serde_json::to_value(&patch);
+        let body = body.map_err(|err| backend(err).wrap(PimErrorCode::Backend, text))?;
+        let json = BTreeMap::from([("Content-Type".into(), "application/json".into())]);
+        let patches = found.iter().enumerate().map(|(index, (_, url))| {
+            let (headers, body) = (json.clone(), Some(body.clone()));
+            MsgraphBatchRequest {
+                headers,
+                body,
+                ..request(index, "PATCH", url.clone())
+            }
+        });
+        let answers = self.batch(io, patches.collect()).await?;
+        let mut count = 0;
+
+        for ((id, _), answer) in found.into_iter().zip(answered(answers, ids.len())) {
+            match part(id, answer) {
+                Ok(_) => count += 1,
+                Err(err) => errors.push(err),
+            }
+        }
+
+        Ok(PimFlagged { count, errors })
+    }
+}
+
+/// The message fields a flag write patches: on a set, the read state, the
+/// follow-up flag, the importance (high or normal) and the categories,
+/// the custom keywords; on an add or a removal, those of `\Seen`,
+/// `\Flagged` and `$Important` only.
+fn patch(flags: &[PimFlag], op: PimFlagOp) -> MsgraphMessage {
+    let has = |iana| flags.iter().any(|flag| flag.iana == Some(iana));
+    let followup = |flagged| MsgraphFollowupFlag {
+        flag_status: Some(match flagged {
+            true => MsgraphFlagStatus::Flagged,
+            false => MsgraphFlagStatus::NotFlagged,
+        }),
+    };
+    let importance = |important| match important {
+        true => MsgraphImportance::High,
+        false => MsgraphImportance::Normal,
+    };
+    let mut patch = MsgraphMessage::default();
+
+    if op == PimFlagOp::Set {
+        patch.is_read = Some(has(PimFlagIana::Seen));
+        patch.flag = Some(followup(has(PimFlagIana::Flagged)));
+        patch.importance = Some(importance(has(PimFlagIana::Important)));
+        let custom = flags.iter().filter(|flag| flag.iana.is_none());
+        patch.categories = MsgraphField::Set(custom.map(|flag| flag.raw.clone()).collect());
+        return patch;
+    }
+
+    let on = op == PimFlagOp::Add;
+    if has(PimFlagIana::Seen) {
+        patch.is_read = Some(on);
+    }
+    if has(PimFlagIana::Flagged) {
+        patch.flag = Some(followup(on));
+    }
+    if has(PimFlagIana::Important) {
+        patch.importance = Some(importance(on));
+    }
+    patch
+}
+
+/// The answers of a batch in the order of its requests, each answered
+/// under its index, `None` for one the batch left out.
+fn answered(answers: Vec<MsgraphBatchResponse>, len: usize) -> Vec<Option<MsgraphBatchResponse>> {
+    let mut slots = Vec::from_iter((0..len).map(|_| None));
+    for answer in answers {
+        let index = answer.id.parse::<usize>().ok();
+        if let Some(slot) = index.and_then(|index| slots.get_mut(index)) {
+            *slot = Some(answer);
+        }
+    }
+    slots
+}
+
+/// The 2xx answer of the message `id` to a batched call, else its item
+/// error: none given; not found on a 404 or a 400
+/// `ErrorInvalidIdMalformed`; else coded as [`refusal`] codes it, its
+/// status and Graph's code as sources.
+fn part(
+    id: &str,
+    answer: Option<MsgraphBatchResponse>,
+) -> core::result::Result<MsgraphBatchResponse, (Option<String>, PimError)> {
+    let Some(answer) = answer else {
+        let text = "Graph batch answer holds no response for this message";
+        return Err((Some(id.to_string()), backend(text)));
+    };
+    let status = answer.status;
+    if (200..300).contains(&status) {
+        return Ok(answer);
+    }
+    let api = match answer.parse::<Value>() {
+        Err(MsgraphSendError::Api(api)) => *api,
+        _ => MsgraphApiError {
+            status,
+            ..Default::default()
+        },
+    };
+    let unknown = status == 404 || (status == 400 && api.code == "ErrorInvalidIdMalformed");
+    let code = match unknown {
+        true => PimErrorCode::MessageNotFound,
+        false => refusal(&api).unwrap_or(PimErrorCode::Backend),
+    };
+    let text = match api.message.is_empty() {
+        true => format!("Graph refused the message with status {status}"),
+        false => format!(
+            "Graph refused the message: {}",
+            pim_text_sanitize(&api.message)
+        ),
+    };
+    let mut err = PimError::new(code, text);
+    err.sources.push(format!("HTTP {status}"));
+    if !api.code.is_empty() {
+        err.sources.push(pim_text_sanitize(&api.code));
+    }
+    Err((Some(id.to_string()), err))
+}
+
+/// A failure Graph gave no reason for, under `backend`.
+fn backend(text: impl ToString) -> PimError {
+    PimError::new(PimErrorCode::Backend, text)
 }
 
 /// The envelope of a listed message, its flags from its read and draft
