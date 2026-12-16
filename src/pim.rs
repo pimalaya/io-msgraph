@@ -1262,3 +1262,367 @@ fn context(text: impl ToString, err: MsgraphSendError) -> PimError {
     let code = err.code;
     err.wrap(code, text)
 }
+
+#[cfg(test)]
+mod tests {
+    use core::{future::Future, pin::pin};
+
+    use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
+
+    use chrono::{DateTime, NaiveDate};
+    use io_free::{
+        buffer::{Handle, ReadBuffer},
+        io::Io,
+        pump::{Pump, PumpState},
+        vocab,
+    };
+    use io_net::{NetAnswer, NetOutput, NetYield};
+    use io_pim::{
+        mail::{
+            envelope::PimEnvelopeList,
+            flag::{PimFlag, PimFlagOp},
+            search::{PimSearchFilter, PimSearchText},
+        },
+        secret::PimSecret,
+    };
+    use io_process::ProcessExec;
+    use secrecy::SecretString;
+    use serde_json::{Value, json};
+
+    use crate::{
+        pim::*,
+        v1::{client::MsgraphSession, rest::batch::MsgraphBatchResponse, send::MsgraphApiError},
+    };
+
+    vocab! {
+        Hand, HandYield, HandOutput {
+            Net(group io_net::net_group),
+            Process(ProcessExec),
+        }
+    }
+
+    const IO: Io<Hand> = Io::new();
+
+    /// Runs `coroutine` over [`Hand`], each connect answered `Handle(0)`,
+    /// each read the next of `reads`: its output and what it wrote.
+    fn hand<F: Future>(reads: &[Vec<u8>], coroutine: F) -> (F::Output, String) {
+        let coroutine = pin!(coroutine);
+        let mut buffer = ReadBuffer::new(1024, 64 * 1024);
+        let mut pump = Pump::<Hand, _, _>::new(coroutine, &mut buffer);
+        let mut reads = VecDeque::from_iter(reads.iter());
+        let mut written = Vec::new();
+
+        let output = loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            match request {
+                HandYield::Net(NetYield::Connect(_)) => {
+                    answer.reply(HandOutput::Net(NetOutput::Connect(Ok(Handle(0)))));
+                }
+                HandYield::Net(NetYield::Write(params)) => {
+                    written.extend_from_slice(&params.bytes);
+                    answer.reply(HandOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                HandYield::Net(NetYield::Read(params)) => {
+                    let chunk = reads.pop_front().map(Vec::as_slice).unwrap_or_default();
+                    let spare = answer.spare(params.handle).expect("read buffer full");
+                    spare[..chunk.len()].copy_from_slice(chunk);
+                    answer.filled(params.handle, chunk.len());
+                }
+                HandYield::Net(NetYield::Close(_)) => {
+                    answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
+                }
+                _ => panic!("a kept session asks no other request"),
+            }
+        };
+
+        assert!(reads.is_empty(), "{} reads never asked", reads.len());
+        (output, String::from_utf8(written).unwrap())
+    }
+
+    /// A 200 carrying `body`.
+    fn ok(body: Value) -> Vec<u8> {
+        let body = body.to_string();
+        let len = body.len();
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{body}").into_bytes()
+    }
+
+    /// A backend over a kept session.
+    fn backend() -> MsgraphPimBackend {
+        let mut session = MsgraphSession::new(SecretString::from("Bearer t"));
+        session.layer.probe = false;
+        let config = MsgraphPimConfig {
+            token: PimSecret::Raw(SecretString::from("t")),
+            user_id: String::from("me"),
+            alpn: Vec::new(),
+        };
+        MsgraphPimBackend {
+            config,
+            session: Some(session),
+            sent: None,
+        }
+    }
+
+    /// A folder id, which a mailbox shaped like one resolves to first.
+    const FOLDER: &str = "AAMkAGI2THVSAAA0000000000000000000=";
+
+    fn list(page: u32, size: u32, messages: Value) -> (PimEnvelopes, String) {
+        let responses = [
+            ok(json!({ "id": FOLDER })),
+            ok(json!({ "value": messages })),
+        ];
+        let mut backend = backend();
+        let run = backend.envelope_list(IO, FOLDER, page, Some(size), false);
+        let (listed, sent) = hand(&responses, run);
+        let Ok(listed) = listed else {
+            panic!("the envelopes were not listed");
+        };
+        (listed, sent)
+    }
+
+    #[test]
+    fn a_page_reads_one_past_it_to_tell_whether_one_follows() {
+        let messages = json!([{ "id": "1" }, { "id": "2" }, { "id": "3" }]);
+        let (listed, sent) = list(2, 2, messages);
+        assert!(sent.contains("?%24top=3&%24skip=2&"), "{sent}");
+        let ids = Vec::from_iter(listed.envelopes.iter().map(|e| e.id.as_str()));
+        assert_eq!((vec!["1", "2"], true), (ids, listed.more));
+    }
+
+    /// v3 bug kept: `$skip` multiplies with a wrap, so a huge page reads
+    /// from the start again.
+    #[test]
+    fn a_huge_page_wraps_its_skip_around() {
+        let (listed, sent) = list((1 << 30) + 1, 4, json!([]));
+        assert!(sent.contains("?%24top=5&%24skip=0&"), "{sent}");
+        assert!(listed.envelopes.is_empty() && !listed.more);
+    }
+
+    fn word(text: &str) -> PimSearchText {
+        PimSearchText {
+            text: String::from(text),
+            phrase: false,
+            prefix: false,
+        }
+    }
+
+    fn day() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 24).unwrap()
+    }
+
+    /// Every combination is parenthesized and every word quoted escaped,
+    /// so KQL syntax in a pattern matches as a word.
+    #[test]
+    fn a_search_lowers_to_kql_each_word_quoted() {
+        use PimSearchFilter as Q;
+
+        let kql = |filter: &Q| kql(filter).unwrap();
+        let from = || Box::new(Q::From(word("bob")));
+        let either = Q::Or(from(), Box::new(Q::Not(Box::new(Q::Attachment))));
+        let either_kql = "(from:\\\"bob\\\") OR (NOT (hasAttachments:true))";
+        assert_eq!(either_kql, kql(&either));
+        let both = Q::And(from(), Box::new(Q::AfterDate(day())));
+        assert_eq!("(from:\\\"bob\\\") AND (sent>2026-11-24)", kql(&both));
+        assert_eq!("sent:2026-11-24", kql(&Q::Date(day())));
+        assert_eq!("sent<2026-11-24", kql(&Q::BeforeDate(day())));
+
+        let words = Q::Address(word("a:b OR \"c\""));
+        let words_kql = "participants:(\\\"a:b\\\" \\\"OR\\\" \\\"c\\\")";
+        assert_eq!(words_kql, kql(&words));
+        let phrase = PimSearchText {
+            phrase: true,
+            ..word("hi there")
+        };
+        assert_eq!("subject:\\\"hi there\\\"", kql(&Q::Subject(phrase)));
+        let prefix = PimSearchText {
+            prefix: true,
+            ..word("bo")
+        };
+        assert_eq!("\\\"bo*\\\"", kql(&Q::Text(prefix)));
+    }
+
+    #[test]
+    fn an_instant_a_flag_and_a_message_id_are_refused_in_kql() {
+        use PimSearchFilter as Q;
+
+        let refused = |filter: &Q| match kql(filter) {
+            Ok(kql) => panic!("expected a refusal, got {kql}"),
+            Err(err) => (err.code.name(), err.text),
+        };
+        let at = DateTime::parse_from_rfc3339("2026-11-24T12:00:00Z").unwrap();
+        let (code, text) = refused(&Q::AfterInstant(at));
+        assert_eq!("search-unsupported", code);
+        assert!(text.ends_with(GRAPH_DAYS), "{text}");
+        let flag = Q::Flag(PimFlag::from_raw("\\Seen"));
+        let (_, text) = refused(&Q::And(Box::new(Q::Attachment), Box::new(flag)));
+        let reason = "Microsoft Graph search has no flag property; use `himalaya \
+            msgraph messages list --filter`";
+        assert!(text.ends_with(reason), "{text}");
+        let (_, text) = refused(&Q::Not(Box::new(Q::MessageId(String::from("a@x")))));
+        assert!(
+            text.ends_with("which takes no other clause beside it"),
+            "{text}"
+        );
+    }
+
+    fn patch(flags: &[&str], op: PimFlagOp) -> Value {
+        let flags = Vec::from_iter(flags.iter().map(|flag| PimFlag::from_raw(*flag)));
+        serde_json::to_value(super::patch(&flags, op)).unwrap()
+    }
+
+    /// An add or a remove writes the properties of its flags only, the
+    /// others dropped; a set writes every property, the keywords as
+    /// categories.
+    #[test]
+    fn a_flag_write_patches_read_flag_importance_and_categories() {
+        let added = patch(&["\\Seen", "$Important", "\\Draft", "Work"], PimFlagOp::Add);
+        assert_eq!(json!({ "isRead": true, "importance": "high" }), added);
+        let removed = patch(&["\\Flagged"], PimFlagOp::Remove);
+        assert_eq!(json!({ "flag": { "flagStatus": "notFlagged" } }), removed);
+        let set = patch(&["\\Flagged", "Work"], PimFlagOp::Set);
+        let set_json = json!({
+            "isRead": false,
+            "flag": { "flagStatus": "flagged" },
+            "importance": "normal",
+            "categories": ["Work"],
+        });
+        assert_eq!(set_json, set);
+    }
+
+    #[test]
+    fn an_envelope_reads_states_categories_and_the_sent_date_first() {
+        let message = json!({
+            "id": "m1",
+            "subject": "Hi",
+            "isRead": true,
+            "isDraft": true,
+            "importance": "high",
+            "flag": { "flagStatus": "complete" },
+            "categories": ["Work"],
+            "internetMessageId": "<a@x>",
+            "from": { "emailAddress": { "name": "Bob", "address": "bob@x" } },
+            "toRecipients": [{ "emailAddress": { "name": "Al" } }],
+            "sentDateTime": "bad",
+            "receivedDateTime": "2026-11-24T10:00:00Z",
+            "hasAttachments": false,
+        });
+        let envelope = envelope(serde_json::from_value(message).unwrap());
+        assert_eq!(
+            ("m1", Some("a@x")),
+            (envelope.id.as_str(), envelope.message_id.as_deref())
+        );
+        let flags = Vec::from_iter(envelope.flags.iter().map(|flag| flag.raw.as_str()));
+        assert_eq!(vec!["\\Seen", "\\Draft", "$Important", "Work"], flags);
+        assert_eq!("bob@x", envelope.from[0].email);
+        assert_eq!(
+            ("", Some("Al")),
+            (
+                envelope.to[0].email.as_str(),
+                envelope.to[0].name.as_deref()
+            )
+        );
+        let date = envelope.date.unwrap().to_rfc3339();
+        assert_eq!("2026-11-24T10:00:00+00:00", date);
+        assert_eq!(Some(false), envelope.has_attachment);
+    }
+
+    fn api(status: u16, code: &str) -> MsgraphApiError {
+        MsgraphApiError {
+            status,
+            code: String::from(code),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_refusal_codes_quota_before_throttling_before_403() {
+        let code = |err: MsgraphApiError| refusal(&err).map(PimErrorCode::name);
+        assert_eq!(Some("quota-exceeded"), code(api(429, "ErrorQuotaExceeded")));
+        assert_eq!(Some("quota-exceeded"), code(api(507, "")));
+        assert_eq!(Some("rate-limited"), code(api(429, "")));
+        assert_eq!(
+            Some("permission-denied"),
+            code(api(403, "ErrorAccessDenied"))
+        );
+        assert_eq!(None, code(api(500, "")));
+    }
+
+    fn answer(id: &str, status: u16, body: Option<Value>) -> MsgraphBatchResponse {
+        MsgraphBatchResponse {
+            id: String::from(id),
+            status,
+            headers: Default::default(),
+            body,
+        }
+    }
+
+    #[test]
+    fn batch_answers_take_the_slot_of_their_index() {
+        let answers = vec![
+            answer("2", 204, None),
+            answer("0", 200, None),
+            answer("9", 200, None),
+        ];
+        let slots = Vec::from_iter(
+            answered(answers, 3)
+                .into_iter()
+                .map(|a| a.map(|a| a.status)),
+        );
+        assert_eq!(vec![Some(200), None, Some(204)], slots);
+    }
+
+    #[test]
+    fn a_batched_call_failed_is_an_item_error() {
+        let failure = |answer| match part("m1", answer) {
+            Ok(_) => panic!("expected an item error"),
+            Err((id, err)) => (id, err.code.name(), err.text, err.sources),
+        };
+        let strings = |items: &[&str]| Vec::from_iter(items.iter().map(|item| String::from(*item)));
+        let error = |code: &str, message: &str| {
+            Some(json!({ "error": { "code": code, "message": message } }))
+        };
+
+        let missing = failure(None);
+        let text = "Graph batch answer holds no response for this message";
+        assert_eq!(
+            (Some(String::from("m1")), "backend", String::from(text)),
+            (missing.0, missing.1, missing.2)
+        );
+        let gone = failure(Some(answer("0", 404, error("ErrorItemNotFound", ""))));
+        let text = String::from("Graph refused the message: unknown Microsoft Graph API error");
+        let sources = strings(&["HTTP 404", "ErrorItemNotFound"]);
+        assert_eq!(
+            ("message-not-found", text, sources),
+            (gone.1, gone.2, gone.3)
+        );
+        let malformed = failure(Some(answer(
+            "0",
+            400,
+            error("ErrorInvalidIdMalformed", "Bad"),
+        )));
+        assert_eq!("message-not-found", malformed.1);
+        let denied = failure(Some(answer("0", 403, error("Denied\u{7}", "No \u{1b}way"))));
+        let text = String::from("Graph refused the message: No \u{fffd}way");
+        let sources = strings(&["HTTP 403", "Denied\u{fffd}"]);
+        assert_eq!(
+            ("permission-denied", text, sources),
+            (denied.1, denied.2, denied.3)
+        );
+    }
+
+    #[test]
+    fn a_message_graph_does_not_know_is_not_found_with_its_answer() {
+        let unread = |api| {
+            let err = unread("m1", MsgraphSendError::Api(Box::new(api)));
+            (err.code.name(), err.text)
+        };
+        let missing = ("message-not-found", String::from("Message `m1` not found"));
+        assert_eq!(missing, unread(api(404, "ErrorItemNotFound")));
+        assert_eq!(missing, unread(api(400, "ErrorInvalidIdMalformed")));
+        assert_eq!("backend", unread(api(400, "ErrorInvalidRequest")).0);
+        assert_eq!("permission-denied", unread(api(403, "")).0);
+    }
+}
