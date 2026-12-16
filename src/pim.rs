@@ -24,7 +24,10 @@ use io_pim::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
         flag::{PimFlag, PimFlagIana, pim_flags},
         header::pim_message_id,
-        mailbox::{PimMailbox, PimMailboxList, PimMailboxRole, PimMailboxes},
+        mailbox::{
+            PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
+            PimMailboxRole, PimMailboxes,
+        },
         message::{PimMessageAdd, PimSubmit},
     },
     secret::PimSecret,
@@ -43,8 +46,12 @@ use crate::v1::{
             mail_folders::{
                 MsgraphMailFolder,
                 child_folders::msgraph_mail_child_folder_list,
+                create::msgraph_mail_folder_create,
+                delete::msgraph_mail_folder_delete,
                 get::msgraph_mail_folder_get,
                 list::{MsgraphMailFolderListParams, msgraph_mail_folder_list},
+                r#move::msgraph_mail_folder_move,
+                update::msgraph_mail_folder_update,
             },
             messages::{
                 MsgraphFlagStatus, MsgraphImportance, MsgraphMessage, MsgraphRecipient,
@@ -142,14 +149,17 @@ impl MsgraphPimBackend {
         Ok(self.session.insert(session))
     }
 
-    /// The folders under `parent`, the top when `None`, every page read.
+    /// The folders under `parent`, the top when `None`, the hidden ones
+    /// with `hidden`, every page read.
     async fn children<V: NetIo + Yields<ProcessExec>>(
         &mut self,
         io: Io<V>,
         parent: Option<&str>,
+        hidden: bool,
     ) -> Result<Vec<MsgraphMailFolder>> {
         let params = MsgraphMailFolderListParams {
             top: Some(FOLDERS_TOP),
+            include_hidden_folders: hidden.then_some(true),
             ..Default::default()
         };
         let session = self.session(io).await?;
@@ -179,7 +189,7 @@ impl MsgraphPimBackend {
         io: Io<V>,
         path: Option<&str>,
     ) -> Result<Vec<(String, MsgraphMailFolder)>> {
-        let top = self.children(io, None).await?.into_iter().rev();
+        let top = self.children(io, None, false).await?.into_iter().rev();
         let mut stack = Vec::from_iter(top.map(|folder| (String::new(), folder)));
         let mut folders = Vec::new();
 
@@ -196,7 +206,7 @@ impl MsgraphPimBackend {
             }
 
             if nested {
-                let children = self.children(io, Some(&id)).await?.into_iter().rev();
+                let children = self.children(io, Some(&id), false).await?.into_iter().rev();
                 stack.extend(children.map(|child| (prefix.clone(), child)));
             }
         }
@@ -521,6 +531,112 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeList<V> for MsgraphPimBackend {
             total: None,
             errors: Vec::new(),
         })
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for MsgraphPimBackend {
+    /// Creates the folder `name` at the top, then moves it under `parent`,
+    /// resolved as listed, when given, io-msgraph creating only top-level
+    /// folders; a failed move leaves it at the top, the error says so. A
+    /// namesake, even hidden, is `mailbox-duplicate`.
+    async fn mailbox_create(
+        &mut self,
+        io: Io<V>,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<(Option<String>, String)> {
+        let parent = match parent {
+            Some(parent) => Some(self.resolve(io, parent).await?),
+            None => None,
+        };
+        let duplicate = format!("Cannot create mailbox `{name}`: it exists already");
+
+        if let Some(parent) = parent.as_deref() {
+            let children = self.children(io, Some(parent), true).await?;
+            if children.iter().any(|folder| folder.display_name == name) {
+                let text = format!("Microsoft Graph folder `{parent}` holds `{name}`");
+                let code = PimErrorCode::MailboxDuplicate;
+                return Err(PimError {
+                    code,
+                    text: duplicate,
+                    sources: vec![text],
+                });
+            }
+        }
+
+        let folder = MsgraphMailFolder {
+            display_name: name.to_string(),
+            ..Default::default()
+        };
+        let session = self.session(io).await?;
+        let create = async |http, auth: &_, user: &_| {
+            msgraph_mail_folder_create(http, auth, user, &folder).await
+        };
+        let created = match session.run(io, create).await {
+            Ok(created) => created.response,
+            Err(err)
+                if parent.is_none()
+                    && err.api().is_some_and(|api| {
+                        api.status == 409 && api.code == "ErrorFolderExists"
+                    }) =>
+            {
+                let code = PimErrorCode::MailboxDuplicate;
+                return Err(PimError::wrapped(code, duplicate, &err as &dyn Error));
+            }
+            Err(err) => return Err(failed(err)),
+        };
+
+        let Some(parent) = parent else {
+            return Ok((Some(created.id), name.to_string()));
+        };
+
+        let id = created.id.as_str();
+        let moved = async |http, auth: &_, user: &_| {
+            msgraph_mail_folder_move(http, auth, user, id, &parent).await
+        };
+        match session.run(io, moved).await {
+            Ok(moved) => Ok((Some(moved.response.id), name.to_string())),
+            Err(err) => Err(context(
+                format!("Folder `{name}` created at the top, not moved under `{parent}`"),
+                err,
+            )),
+        }
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMailboxRename<V> for MsgraphPimBackend {
+    /// Renames the folder, resolved as listed, its parent and id kept.
+    async fn mailbox_rename(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        name: &str,
+    ) -> Result<(Option<String>, String)> {
+        let id = self.resolve(io, mailbox).await?;
+        let folder = MsgraphMailFolder {
+            display_name: name.to_string(),
+            ..Default::default()
+        };
+        let session = self.session(io).await?;
+        let update = async |http, auth: &_, user: &_| {
+            msgraph_mail_folder_update(http, auth, user, &id, &folder).await
+        };
+        session.run(io, update).await.map_err(failed)?;
+        Ok((Some(id), name.to_string()))
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMailboxDelete<V> for MsgraphPimBackend {
+    /// Deletes the folder, resolved as listed, with the messages and the
+    /// folders it holds.
+    async fn mailbox_delete(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
+        let id = self.resolve(io, mailbox).await?;
+        let session = self.session(io).await?;
+        let delete = async |http, auth: &_, user: &_| {
+            msgraph_mail_folder_delete(http, auth, user, &id).await
+        };
+        session.run(io, delete).await.map_err(failed)?;
+        Ok(id)
     }
 }
 
