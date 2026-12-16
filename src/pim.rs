@@ -625,7 +625,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeList<V> for MsgraphPimBackend {
         };
 
         Ok(PimEnvelopes {
-            envelopes: messages.into_iter().map(envelope).collect(),
+            envelopes: messages.into_iter().map(msgraph_pim_envelope).collect(),
             more,
             total: None,
             errors: Vec::new(),
@@ -708,7 +708,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeSearch<V> for MsgraphPimBackend 
             }
             None => (messages, false),
         };
-        let mut envelopes = Vec::from_iter(messages.into_iter().map(envelope));
+        let mut envelopes = Vec::from_iter(messages.into_iter().map(msgraph_pim_envelope));
         pim_envelopes_sort(&mut envelopes, search.sort);
 
         Ok(PimEnvelopes {
@@ -1195,8 +1195,9 @@ fn flags(message: &MsgraphMessage) -> Vec<PimFlag> {
     pim_flags(marks.chain(categories.map(PimFlag::from_raw)))
 }
 
-/// The envelope of a listed message, its flags as [`flags`] reads them.
-fn envelope(message: MsgraphMessage) -> PimEnvelope {
+/// The envelope of a listed message, its flags as [`flags`] reads them,
+/// the dates as RFC 3339, the sent one first.
+pub fn msgraph_pim_envelope(message: MsgraphMessage) -> PimEnvelope {
     let flags = flags(&message);
     let address = |recipient: MsgraphRecipient| PimAddress {
         name: recipient.email_address.name,
@@ -1366,6 +1367,29 @@ mod tests {
         }
     }
 
+    /// A session opens on the token as a bearer credential, the owner and
+    /// the ALPN of the account, no request sent, and is kept after.
+    #[test]
+    fn a_session_opens_on_the_bearer_token_and_is_kept() {
+        use secrecy::ExposeSecret;
+
+        let mut msgraph = backend();
+        msgraph.session = None;
+        msgraph.config.user_id = String::from("a@x.org");
+        msgraph.config.alpn = vec![String::from("http/1.1")];
+
+        let (session, written) = hand(&[], msgraph.session(IO));
+        let session = session.unwrap();
+        assert_eq!("Bearer t", session.http_auth.expose_secret());
+        assert_eq!("a@x.org", session.user_id);
+        assert_eq!(vec![String::from("http/1.1")], session.layer.alpn);
+        assert!(written.is_empty());
+
+        msgraph.session.as_mut().unwrap().user_id = String::from("kept");
+        let (session, _) = hand(&[], msgraph.session(IO));
+        assert_eq!("kept", session.unwrap().user_id);
+    }
+
     /// A folder id, which a mailbox shaped like one resolves to first.
     const FOLDER: &str = "AAMkAGI2THVSAAA0000000000000000000=";
 
@@ -1509,7 +1533,7 @@ mod tests {
             "receivedDateTime": "2026-11-24T10:00:00Z",
             "hasAttachments": false,
         });
-        let envelope = envelope(serde_json::from_value(message).unwrap());
+        let envelope = msgraph_pim_envelope(serde_json::from_value(message).unwrap());
         assert_eq!(
             ("m1", Some("a@x")),
             (envelope.id.as_str(), envelope.message_id.as_deref())
@@ -1527,6 +1551,27 @@ mod tests {
         let date = envelope.date.unwrap().to_rfc3339();
         assert_eq!("2026-11-24T10:00:00+00:00", date);
         assert_eq!(Some(false), envelope.has_attachment);
+    }
+
+    /// A date is read trimmed, a blank one falls back to the received
+    /// date, and a message without states carries no flag.
+    #[test]
+    fn an_envelope_date_is_trimmed_a_blank_one_falling_back() {
+        let date = |sent: &str, received: &str| {
+            let message = json!({
+                "id": "m1",
+                "sentDateTime": sent,
+                "receivedDateTime": received,
+            });
+            let envelope = msgraph_pim_envelope(serde_json::from_value(message).unwrap());
+            assert!(envelope.flags.is_empty());
+            envelope.date.map(|date| date.to_rfc3339())
+        };
+
+        let at = "2026-11-24T10:00:00+05:30";
+        assert_eq!(Some(at), date(" 2026-11-24T10:00:00+05:30 ", "").as_deref());
+        assert_eq!(Some(at), date("  ", at).as_deref());
+        assert_eq!(None, date("", " "));
     }
 
     fn api(status: u16, code: &str) -> MsgraphApiError {
