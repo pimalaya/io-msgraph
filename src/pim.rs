@@ -2,7 +2,8 @@
 //!
 //! Microsoft Graph as a backend of io-pim's contract:
 //! [`MsgraphPimBackend`] lists the mail folders as mailboxes and the
-//! envelopes of one, reads a message, sends one and files its copy, writes
+//! envelopes of one, searches them, reads a message, sends one and files
+//! its copy, writes
 //! the flags of messages, copies, moves and deletes them, over the
 //! session it keeps between calls, its token resolved through io-pim's
 //! secret when the session opens.
@@ -32,6 +33,10 @@ use io_pim::{
         message::{
             PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
             PimMessageTrash, PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
+        },
+        search::{
+            PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchText, pim_envelopes_sort,
+            pim_search_unsupported,
         },
     },
     secret::PimSecret,
@@ -71,6 +76,10 @@ use crate::v1::{
     },
     send::{MsgraphApiError, MsgraphSendError, path_segment, user_path},
 };
+
+/// The refusal of an instant, KQL comparing days alone.
+const GRAPH_DAYS: &str =
+    "Microsoft Graph search compares days alone; give a day (`date:2026-11-24..`) or `today`";
 
 /// The message fields an envelope reads, in one round trip.
 const ENVELOPE_SELECT: &str = "id,subject,from,toRecipients,sentDateTime,receivedDateTime,isRead,isDraft,hasAttachments,internetMessageId,importance,flag,categories";
@@ -624,6 +633,93 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeList<V> for MsgraphPimBackend {
     }
 }
 
+impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeSearch<V> for MsgraphPimBackend {
+    /// The envelopes [`PimEnvelopeList`] reads, those of the messages the
+    /// search's filter matches as a KQL `$search`, a lone message id as a
+    /// `$filter` on `internetMessageId`, matched as KQL does, not by
+    /// substring; without a filter, the listing. Graph refusing `$skip`
+    /// and `$orderby` beside `$search`, the links reach one message past
+    /// the page, every page without a size, then sorted in the search's
+    /// order, the newest first without one, Graph answering by relevance.
+    async fn envelope_search(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        search: &PimSearch<'_>,
+        page: u32,
+        size: Option<u32>,
+        attachment: bool,
+    ) -> Result<PimEnvelopes> {
+        let Some(filter) = search.filter else {
+            let listed = self.envelope_list(io, mailbox, page, size, attachment);
+            let mut listed = listed.await?;
+            pim_envelopes_sort(&mut listed.envelopes, search.sort);
+            return Ok(listed);
+        };
+
+        let folder = self.resolve(io, mailbox).await?;
+        let (query, odata) = match filter {
+            PimSearchFilter::MessageId(id) => {
+                let id = id.replace('\'', "''");
+                (None, Some(format!("internetMessageId eq '<{id}>'")))
+            }
+            filter => (Some(format!("\"{}\"", kql(filter)?)), None),
+        };
+        let window = size.map(|size| {
+            let start = (page.max(1) as usize - 1).saturating_mul(size as usize);
+            (start, start.saturating_add(size as usize))
+        });
+        let top = match window {
+            Some((_, end)) => u32::try_from(end.saturating_add(1))
+                .map_or(MESSAGES_MAX_TOP, |top| top.min(MESSAGES_MAX_TOP)),
+            None => MESSAGES_MAX_TOP,
+        };
+        let params = MsgraphMessageListParams {
+            top: Some(top),
+            select: Some(ENVELOPE_SELECT),
+            search: query.as_deref(),
+            filter: odata.as_deref(),
+            ..Default::default()
+        };
+        let session = self.session(io).await?;
+        let list = async |http, auth: &_, user: &_| {
+            msgraph_message_list(http, auth, user, Some(&folder), &params, None).await
+        };
+        let mut listed = session.run(io, list).await.map_err(failed)?.response;
+        let mut messages = Vec::new();
+
+        loop {
+            messages.append(&mut listed.value);
+            if window.is_some_and(|(_, end)| messages.len() > end) {
+                break;
+            }
+            let Some(next) = listed.next_link else {
+                break;
+            };
+            let get = async |http, auth: &_, _: &_| msgraph_page_get(http, auth, &next, None).await;
+            listed = session.run(io, get).await.map_err(failed)?.response;
+        }
+
+        let (messages, more) = match window {
+            Some((start, end)) => {
+                let more = messages.len() > end;
+                messages.truncate(end);
+                (messages.split_off(start.min(messages.len())), more)
+            }
+            None => (messages, false),
+        };
+        let mut envelopes = Vec::from_iter(messages.into_iter().map(envelope));
+        pim_envelopes_sort(&mut envelopes, search.sort);
+
+        Ok(PimEnvelopes {
+            envelopes,
+            more,
+            total: None,
+            errors: Vec::new(),
+        })
+    }
+}
+
 impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for MsgraphPimBackend {
     /// Creates the folder `name` at the top, then moves it under `parent`,
     /// resolved as listed, when given, io-msgraph creating only top-level
@@ -1018,6 +1114,62 @@ fn part(
         err.sources.push(pim_text_sanitize(&api.code));
     }
     Err((Some(id.to_string()), err))
+}
+
+/// The KQL of a search filter, every combination parenthesized; an
+/// instant, a flag and a message id beside other clauses refused.
+fn kql(filter: &PimSearchFilter) -> Result<String> {
+    use PimSearchFilter as Q;
+
+    let kql = match filter {
+        Q::And(left, right) => format!("({}) AND ({})", kql(left)?, kql(right)?),
+        Q::Or(left, right) => format!("({}) OR ({})", kql(left)?, kql(right)?),
+        Q::Not(inner) => format!("NOT ({})", kql(inner)?),
+        Q::Date(date) => format!("sent:{}", date.format("%Y-%m-%d")),
+        Q::AfterDate(date) => format!("sent>{}", date.format("%Y-%m-%d")),
+        Q::BeforeDate(date) => format!("sent<{}", date.format("%Y-%m-%d")),
+        Q::AfterInstant(_) | Q::BeforeInstant(_) => {
+            return Err(pim_search_unsupported(filter, GRAPH_DAYS));
+        }
+        Q::From(pattern) => format!("from:{}", value_kql(pattern)),
+        Q::To(pattern) => format!("to:{}", value_kql(pattern)),
+        Q::Cc(pattern) => format!("cc:{}", value_kql(pattern)),
+        Q::Bcc(pattern) => format!("bcc:{}", value_kql(pattern)),
+        Q::Address(pattern) => format!("participants:{}", value_kql(pattern)),
+        Q::Subject(pattern) => format!("subject:{}", value_kql(pattern)),
+        Q::Body(pattern) => format!("body:{}", value_kql(pattern)),
+        Q::Text(pattern) => value_kql(pattern),
+        Q::Attachment => String::from("hasAttachments:true"),
+        Q::Flag(_) => {
+            let reason = "Microsoft Graph search has no flag property; use `himalaya msgraph messages list --filter`";
+            return Err(pim_search_unsupported(filter, reason));
+        }
+        Q::MessageId(_) => {
+            let reason = "Microsoft Graph matches a Message-ID through `$filter` alone, which takes no other clause beside it";
+            return Err(pim_search_unsupported(filter, reason));
+        }
+    };
+    Ok(kql)
+}
+
+/// A text as KQL, a `"` dropped: a phrase one quoted string, a prefix
+/// quoted with its `*`, any other word an escaped quoted phrase, so KQL
+/// syntax (`OR`, `x:y`, `alpha*`) matches as a word.
+fn value_kql(text: &PimSearchText) -> String {
+    let quote = |word: &str, star: &str| format!("\\\"{}{star}\\\"", word.replace('"', ""));
+
+    if text.phrase {
+        return quote(&text.text, "");
+    }
+    if text.prefix {
+        return quote(&text.text, "*");
+    }
+
+    let words = Vec::from_iter(text.text.split_whitespace().map(|word| quote(word, "")));
+    match words.as_slice() {
+        [word] => word.clone(),
+        words => format!("({})", words.join(" ")),
+    }
 }
 
 /// A failure Graph gave no reason for, under `backend`.
