@@ -2,10 +2,10 @@
 //!
 //! Microsoft Graph as a backend of io-pim's contract:
 //! [`MsgraphPimBackend`] lists the mail folders as mailboxes and the
-//! envelopes of one, sends a message and files its copy, writes the flags
-//! of messages, copies, moves and deletes them, over the session it keeps
-//! between calls, its token resolved through io-pim's secret when the
-//! session opens.
+//! envelopes of one, reads a message, sends one and files its copy, writes
+//! the flags of messages, copies, moves and deletes them, over the
+//! session it keeps between calls, its token resolved through io-pim's
+//! secret when the session opens.
 
 use core::{error::Error, time::Duration};
 
@@ -30,8 +30,8 @@ use io_pim::{
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate,
         },
         message::{
-            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
-            PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
+            PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
+            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
         },
     },
     secret::PimSecret,
@@ -61,7 +61,10 @@ use crate::v1::{
             messages::{
                 MsgraphFlagStatus, MsgraphFollowupFlag, MsgraphImportance, MsgraphMessage,
                 MsgraphRecipient,
+                get::msgraph_message_get,
+                get_raw::msgraph_message_get_raw,
                 list::{MsgraphMessageListParams, msgraph_message_list},
+                update::msgraph_message_update,
             },
             send_mail::msgraph_mail_send_mime,
         },
@@ -715,6 +718,54 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxDelete<V> for MsgraphPimBackend {
     }
 }
 
+impl<V: NetIo + Yields<ProcessExec>> PimMessageGet<V> for MsgraphPimBackend {
+    /// A plain get of the message's folder and flags, which must be the
+    /// folder, by id else resolved as listed, Graph ids naming messages
+    /// account-wide; then its MIME form (`$value`). With `seen`, `isRead`
+    /// patched on.
+    async fn message_get(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        id: &str,
+        seen: bool,
+    ) -> Result<PimMessage> {
+        let select = Some("id,parentFolderId,isRead,isDraft,importance,flag,categories");
+        let session = self.session(io).await?;
+        let get = async |http, auth: &_, user: &_| {
+            msgraph_message_get(http, auth, user, id, select, None).await
+        };
+        let message = session.run(io, get).await;
+        let message = message.map_err(|err| unread(id, err))?.response;
+        let folder = message.parent_folder_id.as_deref();
+        if folder != Some(mailbox) && folder != Some(&*self.resolve(io, mailbox).await?) {
+            let text = format!("Message `{id}` not found in `{mailbox}`");
+            return Err(PimError::new(PimErrorCode::MessageNotFound, text));
+        }
+
+        let session = self.session(io).await?;
+        let get =
+            async |http, auth: &_, user: &_| msgraph_message_get_raw(http, auth, user, id).await;
+        let raw = session.run(io, get).await;
+        let raw = raw.map_err(|err| unread(id, err))?.response;
+        let mut flags = flags(&message);
+
+        if seen {
+            let seen = [PimFlag::from_iana(PimFlagIana::Seen)];
+            let patch = patch(&seen, PimFlagOp::Add);
+            let session = self.session(io).await?;
+            let update = async |http, auth: &_, user: &_| {
+                msgraph_message_update(http, auth, user, id, &patch).await
+            };
+            session.run(io, update).await.map_err(failed)?;
+            flags.extend(seen);
+        }
+
+        let flags = pim_flags(flags);
+        Ok(PimMessage { raw, flags })
+    }
+}
+
 impl<V: NetIo + Yields<ProcessExec>> PimSubmit<V> for MsgraphPimBackend {
     /// Sends the message (`sendMail`, MIME form), Graph filing it in Sent
     /// Items itself; its bytes kept for the copy.
@@ -968,9 +1019,9 @@ fn backend(text: impl ToString) -> PimError {
     PimError::new(PimErrorCode::Backend, text)
 }
 
-/// The envelope of a listed message, its flags from its read and draft
-/// states, its follow-up flag, its importance and its categories.
-fn envelope(message: MsgraphMessage) -> PimEnvelope {
+/// The flags of a message's read and draft states, its follow-up flag,
+/// its importance and its categories.
+fn flags(message: &MsgraphMessage) -> Vec<PimFlag> {
     let flagged = message.flag.as_ref().and_then(|flag| flag.flag_status);
     let flagged = flagged == Some(MsgraphFlagStatus::Flagged);
     let important = message.importance == Some(MsgraphImportance::High);
@@ -982,9 +1033,13 @@ fn envelope(message: MsgraphMessage) -> PimEnvelope {
     ];
     let marks = marks.into_iter().filter(|mark| mark.0);
     let marks = marks.map(|mark| PimFlag::from_iana(mark.1));
-    let categories = message.categories.into_option().unwrap_or_default();
-    let flags = pim_flags(marks.chain(categories.into_iter().map(PimFlag::from_raw)));
+    let categories = message.categories.as_option().into_iter().flatten();
+    pim_flags(marks.chain(categories.map(PimFlag::from_raw)))
+}
 
+/// The envelope of a listed message, its flags as [`flags`] reads them.
+fn envelope(message: MsgraphMessage) -> PimEnvelope {
+    let flags = flags(&message);
     let address = |recipient: MsgraphRecipient| PimAddress {
         name: recipient.email_address.name,
         email: recipient.email_address.address.unwrap_or_default(),
@@ -1023,6 +1078,23 @@ fn refusal(err: &MsgraphApiError) -> Option<PimErrorCode> {
 fn failed(err: MsgraphSendError) -> PimError {
     let code = err.api().and_then(refusal);
     PimError::caused(code.unwrap_or(PimErrorCode::Backend), &err as &dyn Error)
+}
+
+/// The failure of a request reading the message `id`: not found, Graph's
+/// answer kept as sources, when Graph knows no such message (404, or 400
+/// `ErrorInvalidIdMalformed`), else as [`failed`] codes it.
+fn unread(id: &str, err: MsgraphSendError) -> PimError {
+    let unknown = |api: &MsgraphApiError| match api.status {
+        404 => true,
+        400 => api.code == "ErrorInvalidIdMalformed",
+        _ => false,
+    };
+    if !err.api().is_some_and(unknown) {
+        return failed(err);
+    }
+
+    let text = format!("Message `{id}` not found");
+    PimError::wrapped(PimErrorCode::MessageNotFound, text, &err as &dyn Error)
 }
 
 /// A failure worded `text`, the request that failed and its causes as
