@@ -32,7 +32,10 @@
 //! operation module under [`v1::rest`]), and [`v1::client`]'s commands,
 //! with io-free, io-net, io-http, base64-codec, log, secrecy and url. The
 //! crate ships no client and no host: it builds no connection and picks
-//! no TLS provider.
+//! no TLS provider. The `pim` feature adds [`pim`], the mail of Microsoft
+//! Graph as a backend of io-pim's contract,
+//! [`MsgraphPimBackend`](pim::MsgraphPimBackend), with chrono, io-pim,
+//! io-process and io-time.
 //!
 //! ## Commands
 //!
@@ -218,4 +221,7 @@
 
 extern crate alloc;
 
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 pub mod v1;
