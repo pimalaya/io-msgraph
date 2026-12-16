@@ -6,12 +6,11 @@
 //! it keeps between calls, its token resolved through io-pim's secret
 //! when the session opens.
 
-use core::{error::Error, iter, time::Duration};
+use core::{error::Error, time::Duration};
 
 use alloc::{
     format,
     string::{String, ToString},
-    vec,
     vec::Vec,
 };
 
@@ -26,7 +25,7 @@ use io_pim::{
         header::pim_message_id,
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
-            PimMailboxRole, PimMailboxes,
+            PimMailboxRole, PimMailboxes, pim_mailbox_duplicate,
         },
         message::{PimMessageAdd, PimSubmit},
     },
@@ -289,16 +288,13 @@ impl MsgraphPimBackend {
             }
         }
 
-        let sources = match unknown.map(failed) {
-            Some(err) => iter::once(err.text).chain(err.sources).collect(),
-            None => Vec::new(),
-        };
-        let code = PimErrorCode::MailboxNotFound;
-        let text = format!("Mailbox `{mailbox}` not found");
-        Err(PimError {
-            code,
-            text,
-            sources,
+        let (code, text) = (
+            PimErrorCode::MailboxNotFound,
+            format!("Mailbox `{mailbox}` not found"),
+        );
+        Err(match unknown {
+            Some(err) => failed(err).wrap(code, text),
+            None => PimError::new(code, text),
         })
     }
 
@@ -430,35 +426,26 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMailboxList<V> for MsgraphPimBa
 
         for index in asked {
             let id = index.to_string();
-            let text = "Cannot count the messages of the folder";
+            let backend = |text| PimError::new(PimErrorCode::Backend, text);
             let response = responses.iter().position(|r| r.id == id);
             let count = match response.map(|position| responses.swap_remove(position)) {
-                Some(response) => response
-                    .parse::<MsgraphPage<Value>>()
-                    .map_err(|err| context(text, err).sources),
-                None => Err(vec![String::from(
+                Some(response) => response.parse::<MsgraphPage<Value>>().map_err(failed),
+                None => Err(backend(
                     "Graph batch answer holds no response for this count",
-                )]),
+                )),
             };
-            let count = count.and_then(|page| {
-                let none = || vec![String::from("Graph answered no `@odata.count`")];
-                page.count.ok_or_else(none)
-            });
+            let none = || backend("Graph answered no `@odata.count`");
+            let count = count.and_then(|page| page.count.ok_or_else(none));
             let Some(mailbox) = mailboxes.get_mut(index) else {
                 continue;
             };
 
             match count {
                 Ok(count) => mailbox.total = Some(count),
-                Err(sources) => {
-                    let code = PimErrorCode::MailboxUnreadable;
-                    let text = String::from(text);
-                    let error = PimError {
-                        code,
-                        text,
-                        sources,
-                    };
-                    errors.push((Some(mailbox.id.clone()), error));
+                Err(err) => {
+                    let text = "Cannot count the messages of the folder";
+                    let err = err.wrap(PimErrorCode::MailboxUnreadable, text);
+                    errors.push((Some(mailbox.id.clone()), err));
                     mailbox.total = None;
                     mailbox.unread = None;
                 }
@@ -549,18 +536,13 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for MsgraphPimBackend {
             Some(parent) => Some(self.resolve(io, parent).await?),
             None => None,
         };
-        let duplicate = format!("Cannot create mailbox `{name}`: it exists already");
-
         if let Some(parent) = parent.as_deref() {
             let children = self.children(io, Some(parent), true).await?;
             if children.iter().any(|folder| folder.display_name == name) {
-                let text = format!("Microsoft Graph folder `{parent}` holds `{name}`");
-                let code = PimErrorCode::MailboxDuplicate;
-                return Err(PimError {
-                    code,
-                    text: duplicate,
-                    sources: vec![text],
-                });
+                let mut err = pim_mailbox_duplicate(name, None);
+                err.sources
+                    .push(format!("Microsoft Graph folder `{parent}` holds `{name}`"));
+                return Err(err);
             }
         }
 
@@ -580,8 +562,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for MsgraphPimBackend {
                         api.status == 409 && api.code == "ErrorFolderExists"
                     }) =>
             {
-                let code = PimErrorCode::MailboxDuplicate;
-                return Err(PimError::wrapped(code, duplicate, &err as &dyn Error));
+                return Err(pim_mailbox_duplicate(name, Some(&err)));
             }
             Err(err) => return Err(failed(err)),
         };
@@ -679,16 +660,12 @@ impl<V> PimMessageAdd<V> for MsgraphPimBackend {
 /// states, its follow-up flag, its importance and its categories.
 fn envelope(message: MsgraphMessage) -> PimEnvelope {
     let flagged = message.flag.as_ref().and_then(|flag| flag.flag_status);
+    let flagged = flagged == Some(MsgraphFlagStatus::Flagged);
+    let important = message.importance == Some(MsgraphImportance::High);
     let marks = [
         (message.is_read == Some(true), PimFlagIana::Seen),
-        (
-            flagged == Some(MsgraphFlagStatus::Flagged),
-            PimFlagIana::Flagged,
-        ),
-        (
-            message.importance == Some(MsgraphImportance::High),
-            PimFlagIana::Important,
-        ),
+        (flagged, PimFlagIana::Flagged),
+        (important, PimFlagIana::Important),
         (message.is_draft == Some(true), PimFlagIana::Draft),
     ];
     let marks = marks.into_iter().filter(|mark| mark.0);
@@ -702,12 +679,10 @@ fn envelope(message: MsgraphMessage) -> PimEnvelope {
     };
     let date = |raw: Option<String>| DateTime::parse_from_rfc3339(raw?.trim()).ok();
     let to = message.to_recipients.into_option().unwrap_or_default();
+    let message_id = message.internet_message_id.as_deref();
 
     PimEnvelope {
-        message_id: message
-            .internet_message_id
-            .as_deref()
-            .and_then(pim_message_id),
+        message_id: message_id.and_then(pim_message_id),
         in_reply_to: Vec::new(),
         flags,
         subject: message.subject,
@@ -742,9 +717,6 @@ fn failed(err: MsgraphSendError) -> PimError {
 /// sources, coded as [`failed`] codes it.
 fn context(text: impl ToString, err: MsgraphSendError) -> PimError {
     let err = failed(err);
-    PimError {
-        code: err.code,
-        text: text.to_string(),
-        sources: iter::once(err.text).chain(err.sources).collect(),
-    }
+    let code = err.code;
+    err.wrap(code, text)
 }
