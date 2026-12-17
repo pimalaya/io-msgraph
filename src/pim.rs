@@ -5,8 +5,8 @@
 //! envelopes of one, searches them, reads a message, sends one and files
 //! its copy, writes
 //! the flags of messages, copies, moves and deletes them, over the
-//! session it keeps between calls, its token resolved through io-pim's
-//! secret when the session opens.
+//! session it keeps between calls, its token asked of the host when the
+//! session opens.
 
 use core::{error::Error, time::Duration};
 
@@ -39,9 +39,8 @@ use io_pim::{
             pim_search_unsupported,
         },
     },
-    secret::PimSecret,
+    secret::{PimSecretGet, PimSecretKey},
 };
-use io_process::ProcessExec;
 use io_time::{TimeAsk, TimeIo};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -129,8 +128,8 @@ const BATCH_MAX_WAIT: u64 = 10;
 /// The Graph account: the OAuth 2.0 token, the owner of the mailbox and
 /// the protocols an `https` connection offers through ALPN.
 pub struct MsgraphPimConfig {
-    /// The bearer token.
-    pub token: PimSecret,
+    /// The key of the bearer token.
+    pub token: PimSecretKey,
     /// The owner of the mailbox, `me`, a user id or a principal name.
     pub user_id: String,
     /// The protocols an `https` connection offers through ALPN.
@@ -150,8 +149,9 @@ pub struct MsgraphPimBackend {
 }
 
 impl MsgraphPimBackend {
-    /// The kept session, else one built on the token, no request sent.
-    pub async fn session<V: Yields<ProcessExec>>(
+    /// The kept session, else one built on the token asked of the host, no
+    /// request sent. A refused token stays with the host.
+    pub async fn session<V: Yields<PimSecretGet>>(
         &mut self,
         io: Io<V>,
     ) -> Result<&mut MsgraphSession> {
@@ -159,7 +159,8 @@ impl MsgraphPimBackend {
             return Ok(self.session.insert(kept));
         }
 
-        let token = self.config.token.get(io).await?;
+        let token = io.r#yield::<PimSecretGet, _, _>(self.config.token, |token| token);
+        let token = token.await?;
         let auth = format!("Bearer {}", token.expose_secret());
         let mut session = MsgraphSession::new(SecretString::from(auth));
         session.user_id = self.config.user_id.clone();
@@ -170,7 +171,7 @@ impl MsgraphPimBackend {
     /// The folders under `parent`, the top when `None`, every page read;
     /// with `namesake`, the hidden ones too, and the pages only up to the
     /// first holding a folder of that name.
-    async fn children<V: NetIo + Yields<ProcessExec>>(
+    async fn children<V: NetIo + Yields<PimSecretGet>>(
         &mut self,
         io: Io<V>,
         parent: Option<&str>,
@@ -208,7 +209,7 @@ impl MsgraphPimBackend {
     /// Every folder named by its path, each followed by its children;
     /// with `path`, only the one at that path, walking only the folders
     /// leading to it.
-    async fn folders<V: NetIo + Yields<ProcessExec>>(
+    async fn folders<V: NetIo + Yields<PimSecretGet>>(
         &mut self,
         io: Io<V>,
         path: Option<&str>,
@@ -241,7 +242,7 @@ impl MsgraphPimBackend {
     /// The id of the folder Graph knows by `value`, else its answer when
     /// it knows none: 404, 400 `ErrorInvalidIdMalformed`, or a value no
     /// path segment carries.
-    async fn folder_id<V: NetIo + Yields<ProcessExec>>(
+    async fn folder_id<V: NetIo + Yields<PimSecretGet>>(
         &mut self,
         io: Io<V>,
         value: &str,
@@ -269,7 +270,7 @@ impl MsgraphPimBackend {
     /// like one (a hidden folder), then as a path, then by the well-known
     /// name of its role or spelling. Several at one path are refused, none
     /// is `mailbox-not-found` with Graph's last answer.
-    async fn resolve<V: NetIo + Yields<ProcessExec>>(
+    async fn resolve<V: NetIo + Yields<PimSecretGet>>(
         &mut self,
         io: Io<V>,
         mailbox: &str,
@@ -327,7 +328,7 @@ impl MsgraphPimBackend {
     /// a `GET` answered 5xx, sent again after the round's longest
     /// `Retry-After` (a second by default), up to [`BATCH_RETRIES`] times;
     /// the answers in no order.
-    async fn batch<V: NetIo + Yields<ProcessExec> + TimeIo>(
+    async fn batch<V: NetIo + Yields<PimSecretGet> + TimeIo>(
         &mut self,
         io: Io<V>,
         mut requests: Vec<MsgraphBatchRequest>,
@@ -375,7 +376,7 @@ impl MsgraphPimBackend {
     /// The id of each well-known folder carrying a role, Graph v1.0
     /// listing folders without it; a name the mailbox lacks (404) is
     /// skipped, any other failure fails, lest a role go missing.
-    async fn roles<V: NetIo + Yields<ProcessExec> + TimeIo>(
+    async fn roles<V: NetIo + Yields<PimSecretGet> + TimeIo>(
         &mut self,
         io: Io<V>,
     ) -> Result<Vec<(String, PimMailboxRole)>> {
@@ -413,7 +414,7 @@ impl MsgraphPimBackend {
     /// `parentFolderId` tells, Graph ids naming messages account-wide;
     /// beside the error of each other one.
     #[allow(clippy::type_complexity)]
-    async fn found<'a, V: NetIo + Yields<ProcessExec> + TimeIo>(
+    async fn found<'a, V: NetIo + Yields<PimSecretGet> + TimeIo>(
         &mut self,
         io: Io<V>,
         folder: &str,
@@ -461,7 +462,7 @@ impl MsgraphPimBackend {
     /// One batched `method` call per message `found`, at its URL followed
     /// by `suffix`, with `body` as JSON when given: how many succeeded,
     /// beside `errors` then the error of each other one.
-    async fn write<V: NetIo + Yields<ProcessExec> + TimeIo>(
+    async fn write<V: NetIo + Yields<PimSecretGet> + TimeIo>(
         &mut self,
         io: Io<V>,
         found: Vec<(&str, String)>,
@@ -493,7 +494,7 @@ impl MsgraphPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMailboxList<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMailboxList<V> for MsgraphPimBackend {
     /// Every folder named by its path, each followed by its children, a
     /// well-known one carrying its role. With `counts`, the unread count
     /// as Graph gives it and the messages counted by a batched `$count`
@@ -568,7 +569,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMailboxList<V> for MsgraphPimBa
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeList<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimEnvelopeList<V> for MsgraphPimBackend {
     /// The page of the folder `mailbox` names, resolved as `resolve` does,
     /// by `$skip`, read one past it (Graph gives a next link after an
     /// exactly full last page too); without a size, every page. No total,
@@ -633,7 +634,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeList<V> for MsgraphPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeSearch<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimEnvelopeSearch<V> for MsgraphPimBackend {
     /// The envelopes [`PimEnvelopeList`] reads, those of the messages the
     /// search's filter matches as a KQL `$search`, a lone message id as a
     /// `$filter` on `internetMessageId`, matched as KQL does, not by
@@ -720,7 +721,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeSearch<V> for MsgraphPimBackend 
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimMailboxCreate<V> for MsgraphPimBackend {
     /// Creates the folder `name` at the top, then moves it under `parent`,
     /// resolved as listed, when given, io-msgraph creating only top-level
     /// folders; a failed move leaves it at the top, the error says so. A
@@ -784,7 +785,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for MsgraphPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMailboxRename<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimMailboxRename<V> for MsgraphPimBackend {
     /// Renames the folder, resolved as listed, its parent and id kept.
     async fn mailbox_rename(
         &mut self,
@@ -806,7 +807,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxRename<V> for MsgraphPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMailboxDelete<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimMailboxDelete<V> for MsgraphPimBackend {
     /// Deletes the folder, resolved as listed, with the messages and the
     /// folders it holds.
     async fn mailbox_delete(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
@@ -820,7 +821,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxDelete<V> for MsgraphPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMessageGet<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimMessageGet<V> for MsgraphPimBackend {
     /// A plain get of the message's folder and flags, which must be the
     /// folder, by id else resolved as listed, Graph ids naming messages
     /// account-wide; then its MIME form (`$value`). With `seen`, `isRead`
@@ -868,7 +869,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageGet<V> for MsgraphPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimSubmit<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimSubmit<V> for MsgraphPimBackend {
     /// Sends the message (`sendMail`, MIME form), Graph filing it in Sent
     /// Items itself; its bytes kept for the copy.
     async fn submit(&mut self, io: Io<V>, message: &[u8]) -> Result<()> {
@@ -903,7 +904,7 @@ impl<V> PimMessageAdd<V> for MsgraphPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimFlagWrite<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimFlagWrite<V> for MsgraphPimBackend {
     /// Patches the [`patch`] of `flags` on the messages of `ids` the folder,
     /// resolved as listed, holds, as [`MsgraphPimBackend::found`] finds
     /// them; one batched `PATCH` each, none for an empty patch. A message
@@ -935,7 +936,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimFlagWrite<V> for MsgraphPimBack
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageCopy<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMessageCopy<V> for MsgraphPimBackend {
     /// Copies the messages of `ids` the folder `from` holds, as
     /// [`MsgraphPimBackend::found`] finds them, into the folder `to`, both
     /// resolved as listed, one batched `copy` each.
@@ -955,7 +956,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageCopy<V> for MsgraphPimBa
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageMove<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMessageMove<V> for MsgraphPimBackend {
     /// Moves the messages of `ids` the folder `from` holds, as
     /// [`MsgraphPimBackend::found`] finds them, into the folder `to`, both
     /// resolved as listed, one batched `move` each; into `from` itself,
@@ -981,7 +982,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageMove<V> for MsgraphPimBa
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageTrash<V> for MsgraphPimBackend {
+impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMessageTrash<V> for MsgraphPimBackend {
     /// The well-known Deleted Items folder, `None` when Graph knows none.
     async fn mailbox_trash(&mut self, io: Io<V>) -> Result<Option<String>> {
         Ok(self.folder_id(io, "deleteditems").await?.ok())
@@ -1284,9 +1285,8 @@ mod tests {
             flag::{PimFlag, PimFlagOp},
             search::{PimSearchFilter, PimSearchText},
         },
-        secret::PimSecret,
+        secret::{PimSecretGet, PimSecretKey},
     };
-    use io_process::ProcessExec;
     use secrecy::SecretString;
     use serde_json::{Value, json};
 
@@ -1298,14 +1298,15 @@ mod tests {
     vocab! {
         Hand, HandYield, HandOutput {
             Net(group io_net::net_group),
-            Process(ProcessExec),
+            SecretGet(PimSecretGet),
         }
     }
 
     const IO: Io<Hand> = Io::new();
 
     /// Runs `coroutine` over [`Hand`], each connect answered `Handle(0)`,
-    /// each read the next of `reads`: its output and what it wrote.
+    /// each read the next of `reads`, each token asked `t`: its output and
+    /// what it wrote, with a line in angle brackets for each token asked.
     fn hand<F: Future>(reads: &[Vec<u8>], coroutine: F) -> (F::Output, String) {
         let coroutine = pin!(coroutine);
         let mut buffer = ReadBuffer::new(1024, 64 * 1024);
@@ -1336,7 +1337,11 @@ mod tests {
                 HandYield::Net(NetYield::Close(_)) => {
                     answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
                 }
-                _ => panic!("a kept session asks no other request"),
+                HandYield::SecretGet(PimSecretKey(key)) => {
+                    written.extend_from_slice(format!("<get {key}>\r\n").as_bytes());
+                    answer.reply(HandOutput::SecretGet(Ok(SecretString::from("t"))));
+                }
+                _ => panic!("a binding asks no other request"),
             }
         };
 
@@ -1356,7 +1361,7 @@ mod tests {
         let mut session = MsgraphSession::new(SecretString::from("Bearer t"));
         session.layer.probe = false;
         let config = MsgraphPimConfig {
-            token: PimSecret::Raw(SecretString::from("t")),
+            token: PimSecretKey(0),
             user_id: String::from("me"),
             alpn: Vec::new(),
         };
@@ -1368,7 +1373,8 @@ mod tests {
     }
 
     /// A session opens on the token as a bearer credential, the owner and
-    /// the ALPN of the account, no request sent, and is kept after.
+    /// the ALPN of the account, the token asked of the host, no request
+    /// sent, and is kept after.
     #[test]
     fn a_session_opens_on_the_bearer_token_and_is_kept() {
         use secrecy::ExposeSecret;
@@ -1383,11 +1389,12 @@ mod tests {
         assert_eq!("Bearer t", session.http_auth.expose_secret());
         assert_eq!("a@x.org", session.user_id);
         assert_eq!(vec![String::from("http/1.1")], session.layer.alpn);
-        assert!(written.is_empty());
+        assert_eq!("<get 0>\r\n", written);
 
         msgraph.session.as_mut().unwrap().user_id = String::from("kept");
-        let (session, _) = hand(&[], msgraph.session(IO));
+        let (session, written) = hand(&[], msgraph.session(IO));
         assert_eq!("kept", session.unwrap().user_id);
+        assert!(written.is_empty());
     }
 
     /// A folder id, which a mailbox shaped like one resolves to first.
