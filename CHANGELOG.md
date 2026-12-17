@@ -23,6 +23,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Redacted the request URL and the paging or delta links the coroutines log, through io-http's `HttpUrlLog`: the userinfo marked `[REDACTED]@`, the query values (Graph's token among them) redacted behind their keys, no fragment. The `Debug` of `MsgraphPage` shows its `next_link` and `delta_link` the same way, the `Debug` of `MsgraphBatchRequest` its `url`, and the `Debug` of `MsgraphBatchResponse` the links of its body, so that the trace of an output, or a caller printing it, shows no token.
 - **BREAKING**: Moved onto io-net, io-free holding no request since its split of 2026-12-13: `MsgraphRun` and `MsgraphRunAsync` are implemented for every runner whose vocabulary is `io_net::NetIo` in place of `io_free::net::NetIo`, `MsgraphSession::profile` is an `io_net::connect::NetProfile` in place of `io_free::net::connect::NetProfile`, and the network errors `MsgraphSendError::Send` carries through io-http's `HttpSendError` are `io_net::NetError`. A catalogue names io-net-std's net module (`net: io_net_std;`) in place of io-free-hosts' `net::std`. The `client` feature pulls io-net beside io-free.
 
+### Added
+
+- Added to the `pim` feature the declarations of io-pim's `apps-only-declare`: `MsgraphPimBackend` implements `PimCapabilities` (the rows of what Microsoft Graph serves of the contract, each with its level and note), `PimSession` (the session built on its token before a command, no request sent) and, with the contract's `Unsupported` defaults, `PimVacationGet` and `PimVacationSet`, so that io-pim's `pim_backends!` delegates every capability to it.
+
 ### Removed
 
 - **BREAKING**: Removed the `v1::query` module for io-http's `rfc3986::query`, the family's one query serializer: `to_query_pairs` is `http_query_serialize`, which returns a `Result`, and `MsgraphQueryError` is `HttpQuerySerializeError`. `client` enables `io-http/serde`, and the serializer no longer builds without `client`. No request changes on the wire.

@@ -7,6 +7,11 @@
 //! the flags of messages, copies, moves and deletes them, over the
 //! session it keeps between calls, its token asked of the host when the
 //! session opens.
+//!
+//! It declares what it serves, each capability with its level and its
+//! note (io-pim's `PimCapabilities`), the others answered `Unsupported`,
+//! and its session is built before a command, no request sent
+//! (`PimSession`).
 
 use core::{error::Error, time::Duration};
 
@@ -21,6 +26,10 @@ use chrono::DateTime;
 use io_free::{io::Io, vocab::Yields};
 use io_net::NetIo;
 use io_pim::{
+    capability::{
+        PimCapabilities, PimCapability as C, PimSearchOption as O,
+        PimSupport::{self, Full, None as Not, Partial},
+    },
     error::{PimError, PimErrorCode, Result, pim_text_sanitize},
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
@@ -38,8 +47,10 @@ use io_pim::{
             PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchText, pim_envelopes_sort,
             pim_search_unsupported,
         },
+        vacation::{PimVacationGet, PimVacationSet},
     },
     secret::{PimSecretGet, PimSecretKey},
+    session::PimSession,
 };
 use io_time::{TimeAsk, TimeIo};
 use secrecy::{ExposeSecret, SecretString};
@@ -79,6 +90,12 @@ use crate::v1::{
 /// The refusal of an instant, KQL comparing days alone.
 const GRAPH_DAYS: &str =
     "Microsoft Graph search compares days alone; give a day (`date:2026-11-24..`) or `today`";
+
+/// Why no flag is searched.
+const GRAPH_FLAG: &str = "KQL has no flag property, and Graph takes no `$filter` beside `$search`";
+
+/// What a page-local sort leaves out.
+const PAGE_SORT: &str = "orders the fetched page only, the server answering in its own order";
 
 /// The message fields an envelope reads, in one round trip.
 const ENVELOPE_SELECT: &str = "id,subject,from,toRecipients,sentDateTime,receivedDateTime,isRead,isDraft,hasAttachments,internetMessageId,importance,flag,categories";
@@ -493,6 +510,100 @@ impl MsgraphPimBackend {
         Ok(PimMessagesDone { count, errors })
     }
 }
+
+/// Microsoft Graph.
+impl PimCapabilities for MsgraphPimBackend {
+    const CAPABILITIES: &'static [(C, PimSupport)] = &[
+        (C::MailboxList, Full),
+        (C::EnvelopeList, Full),
+        (C::MessageRead, Full),
+        (C::AttachmentList, Full),
+        (C::MessageMove, Full),
+        (C::FlagsSeen, Full),
+        (C::FlagsFlagged, Full),
+        (C::Search(O::Text), Full),
+        (C::Search(O::Title), Full),
+        (C::Search(O::Body), Full),
+        (C::Search(O::From), Full),
+        (C::Search(O::To), Full),
+        (C::Search(O::Cc), Full),
+        (C::Search(O::Bcc), Full),
+        (C::Search(O::With), Full),
+        (C::Search(O::IsRead), Not(GRAPH_FLAG)),
+        (C::Search(O::IsFlagged), Not(GRAPH_FLAG)),
+        (C::Search(O::IsAnswered), Not(GRAPH_FLAG)),
+        (C::Search(O::IsDraft), Not(GRAPH_FLAG)),
+        (C::Search(O::Tag), Not(GRAPH_FLAG)),
+        (C::Search(O::HasAttachment), Full),
+        (C::Search(O::Date), Full),
+        (C::Search(O::DateInstant), Not(GRAPH_DAYS)),
+        (
+            C::Search(O::Mid),
+            Partial("alone, Graph taking no `$filter` beside `$search`"),
+        ),
+        (C::Search(O::SortNewestFirst), Partial(PAGE_SORT)),
+        (C::Search(O::SortOldestFirst), Partial(PAGE_SORT)),
+        (C::Search(O::SortTitle), Partial(PAGE_SORT)),
+        (C::Search(O::SortSender), Partial(PAGE_SORT)),
+        (
+            C::Search(O::SortRelevance),
+            Not("no ranking without an index; a pimdir store's index ranks"),
+        ),
+        (
+            C::MailboxCreate,
+            Partial("under `--parent`, created at the top then moved under it, two requests"),
+        ),
+        (C::MailboxRename, Full),
+        (
+            C::MailboxDelete,
+            Partial("the folders it holds are deleted with it"),
+        ),
+        (
+            C::FlagsImportant,
+            Partial("`importance: high`, the sender's priority rather than the reader's mark"),
+        ),
+        (
+            C::FlagsJunk,
+            Not("Graph has no junk mark; `message move` to the Junk Email folder"),
+        ),
+        (
+            C::Vacation,
+            Not("Graph keeps it in `mailboxSettings`, which io-msgraph does not cover yet"),
+        ),
+        (
+            C::EnvelopeSearch,
+            Partial("text matches by KQL words, and results come in relevance order"),
+        ),
+        (
+            C::MessageAdd,
+            Not("Graph creates drafts only; `msgraph messages create` makes one"),
+        ),
+        (C::MessageCopy, Full),
+        (C::MessageRemove, Full),
+        (C::MessageTrash, Full),
+        (C::FlagsAnswered, Not("Graph has no field for it")),
+        (C::FlagsDraft, Not("Graph's `isDraft` is read-only")),
+        (C::Submit, Full),
+        (
+            C::SubmitCopy,
+            Partial(
+                "Graph files every message it sends in Sent Items itself: `--save` and `message.send.save-copy` are ignored on a send, `--no-save` refused",
+            ),
+        ),
+    ];
+}
+
+impl<V: Yields<PimSecretGet>> PimSession<V> for MsgraphPimBackend {
+    /// The kept session, else one built on the token ([`Self::session`]),
+    /// no request sent.
+    async fn session_open(&mut self, io: Io<V>) -> Result<()> {
+        self.session(io).await.map(drop)
+    }
+}
+
+impl<V> PimVacationGet<V> for MsgraphPimBackend {}
+
+impl<V> PimVacationSet<V> for MsgraphPimBackend {}
 
 impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMailboxList<V> for MsgraphPimBackend {
     /// Every folder named by its path, each followed by its children, a
