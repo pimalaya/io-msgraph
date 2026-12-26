@@ -1,3 +1,5 @@
+//! # Messages
+//!
 //! Microsoft Graph messages (`users.messages`): list, delta, get (JSON
 //! and raw MIME), create draft (JSON and raw MIME), update, delete,
 //! move, copy, send and the nested attachments collection.
@@ -238,7 +240,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    use alloc::{format, vec, vec::Vec};
 
     use crate::v1::{field::MsgraphField, rest::users::messages::MsgraphMessage};
 
@@ -255,5 +257,35 @@ mod tests {
             r#"{"categories":[]}"#
         );
         assert_eq!(serde_json::to_string(&keep).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_cleared_recipient_list_reaches_the_patch() {
+        let patch = MsgraphMessage {
+            to_recipients: MsgraphField::Set(vec![]),
+            cc_recipients: MsgraphField::Set(vec![]),
+            bcc_recipients: MsgraphField::Set(vec![]),
+            reply_to: MsgraphField::Set(vec![]),
+            ..Default::default()
+        };
+        let body = serde_json::to_string(&patch).unwrap();
+        for list in ["toRecipients", "ccRecipients", "bccRecipients", "replyTo"] {
+            assert!(body.contains(&format!("\"{list}\":[]")), "got: {body}");
+        }
+
+        let patch = MsgraphMessage {
+            is_read: Some(true),
+            ..Default::default()
+        };
+        let body = serde_json::to_string(&patch).unwrap();
+        assert!(!body.contains("Recipients"), "got: {body}");
+
+        let read: MsgraphMessage = serde_json::from_str(
+            r#"{ "toRecipients": [{ "emailAddress": { "address": "a@x.org" } }], "ccRecipients": [] }"#,
+        )
+        .unwrap();
+        assert_eq!(read.to_recipients.as_option().map(Vec::len), Some(1));
+        assert_eq!(read.cc_recipients, MsgraphField::Set(vec![]));
+        assert!(read.bcc_recipients.is_unset());
     }
 }

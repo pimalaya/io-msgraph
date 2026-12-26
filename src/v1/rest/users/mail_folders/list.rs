@@ -1,31 +1,33 @@
+//! # Mail folder list
+//!
 //! List the Microsoft Graph mail folders (`GET /me/mailFolders`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/user-list-mailfolders>
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_serialize};
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        page::MsgraphPage,
-        query::to_query_pairs,
-        rest::users::mail_folders::MsgraphMailFolder,
-        send::{MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, user_path},
+use crate::v1::{
+    page::MsgraphPage,
+    rest::users::mail_folders::MsgraphMailFolder,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        user_path,
     },
 };
 
 /// One page of mail folders.
-pub type MsgraphMailFoldersListResponse = MsgraphPage<MsgraphMailFolder>;
+pub type MsgraphMailFolderListResponse = MsgraphPage<MsgraphMailFolder>;
 
 /// OData query parameters for listing mail folders.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub struct MsgraphMailFoldersListParams<'a> {
+pub struct MsgraphMailFolderListParams<'a> {
     /// Maximum number of folders per page (`$top`).
     #[serde(rename = "$top")]
     pub top: Option<u32>,
@@ -41,39 +43,50 @@ pub struct MsgraphMailFoldersListParams<'a> {
 }
 
 /// Lists the Microsoft Graph mail folders of a mailbox.
-pub struct MsgraphMailFoldersList {
-    send: MsgraphSend<MsgraphMailFoldersListResponse>,
+///
+/// Lists the top-level mail folders, filtered by the OData
+/// `params`.
+pub async fn msgraph_mail_folder_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    user_id: &str,
+    params: &MsgraphMailFolderListParams<'_>,
+) -> Result<MsgraphSendOutput<MsgraphMailFolderListResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph mail folders listing");
+    trace!("params: {params:?}");
+
+    let user = user_path(user_id)?;
+    let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/mailFolders"))?;
+    url.query_pairs_mut()
+        .extend_pairs(http_query_serialize(params)?);
+
+    let request = MsgraphRequest::get(http_auth, url);
+
+    let out = msgraph_send(io, request).await?;
+    debug!("mail folders listed");
+    trace!("out: {out:?}");
+    Ok(out)
 }
 
-impl MsgraphMailFoldersList {
-    /// Lists the top-level mail folders, filtered by the OData
-    /// `params`.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        params: &MsgraphMailFoldersListParams,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph mail folders listing");
-        trace!("params: {params:?}");
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
 
-        let user = user_path(user_id)?;
-        let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/mailFolders"))?;
-        url.query_pairs_mut().extend_pairs(to_query_pairs(params));
+    use io_http::rfc3986::query::http_query_serialize;
 
-        let send = MsgraphSend::get(auth, url);
+    use crate::v1::rest::users::mail_folders::list::MsgraphMailFolderListParams;
 
-        Ok(Self { send })
-    }
-}
+    #[test]
+    fn query_pairs_rename_to_odata_options() {
+        let params = MsgraphMailFolderListParams {
+            top: Some(10),
+            include_hidden_folders: Some(true),
+            ..Default::default()
+        };
 
-impl MsgraphCoroutine for MsgraphMailFoldersList {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphMailFoldersListResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("mail folders listed");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
+        let pairs = http_query_serialize(&params).unwrap();
+        assert!(pairs.contains(&(String::from("$top"), String::from("10"))));
+        assert!(pairs.contains(&(String::from("includeHiddenFolders"), String::from("true"))));
+        assert_eq!(pairs.len(), 2);
     }
 }

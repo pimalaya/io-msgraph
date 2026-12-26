@@ -43,6 +43,7 @@ use core::fmt;
 
 use alloc::{
     borrow::{Cow, ToOwned},
+    boxed::Box,
     collections::BTreeSet,
     format,
     string::{String, ToString},
@@ -56,7 +57,6 @@ use ical::{
     tree::{
         codec::Codec,
         cst::{IcalCst, IcalItem},
-        error::IcalParseError,
         line::IcalLine,
         param::{tzid::TZID, value::VALUE},
     },
@@ -134,7 +134,8 @@ impl MsgraphTodoTask {
     /// Graph-only fields stay Unset. Dates without a zone are read in
     /// `time_zone`.
     pub fn from_ical(contents: &[u8], time_zone: &str) -> Result<Self, MsgraphTodoTaskIcalError> {
-        let calendar = IcalCst::parse(contents).map_err(MsgraphTodoTaskIcalError::Parse)?;
+        let calendar = IcalCst::parse(contents)
+            .map_err(|err| MsgraphTodoTaskIcalError::Parse(Box::new(err)))?;
         project(find_vtodo(&calendar)?, &Caller::new(time_zone))
     }
 
@@ -227,7 +228,7 @@ impl MsgraphTodoTask {
 #[derive(Debug)]
 pub enum MsgraphTodoTaskIcalError {
     /// The document does not parse.
-    Parse(IcalParseError),
+    Parse(Box<dyn core::error::Error + Send + Sync>),
     /// The document holds no VTODO.
     NoTodo,
     /// The document holds a component To Do does not model.
@@ -1013,10 +1014,12 @@ fn graph_status_from_ical(value: &str) -> Option<MsgraphTodoTaskStatus> {
 mod tests {
     use alloc::{string::String, vec::Vec};
 
+    use jiff::{civil::Date, tz::TimeZone};
+
     use crate::v1::{
         field::MsgraphField,
         rest::users::{
-            contacts::tests::*,
+            contacts::{MsgraphSingleValueExtendedProperty, tests::*},
             events::{
                 MsgraphDateTimeTimeZone, MsgraphDayOfWeek, MsgraphRecurrencePatternType,
                 MsgraphRecurrenceRangeType,
@@ -1102,6 +1105,72 @@ mod tests {
         task.id = "AAMkTASK=".into();
         task.last_modified_date_time = Some("2026-11-06T08:00:00Z".into());
         task
+    }
+
+    #[test]
+    fn minted_attachments_are_not_written_back() {
+        let read = graph_task().to_ical(PARIS);
+        let task = MsgraphTodoTask::from_ical(read.as_bytes(), PARIS).unwrap();
+
+        let stash = stash_lines(&task.single_value_extended_properties);
+        assert_eq!(stash, ["UID:task-1", "CONTACT:Bob"]);
+        assert!(task.linked_resources.is_empty());
+    }
+
+    #[test]
+    fn a_recurrence_without_a_date_is_stashed() {
+        let doc = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:6\r\nRRULE:FREQ=DAILY\r\n\
+            END:VTODO\r\nEND:VCALENDAR\r\n";
+
+        let task = MsgraphTodoTask::from_ical(doc.as_bytes(), PARIS).unwrap();
+
+        assert_eq!(task.recurrence, MsgraphField::Null);
+        assert!(
+            stash_lines(&task.single_value_extended_properties)
+                .contains(&String::from("RRULE:FREQ=DAILY"))
+        );
+        assert!(lines(&stored(task).to_ical(PARIS)).contains(&"RRULE:FREQ=DAILY"));
+    }
+
+    /// A document whose VTODO holds `extra`, its lines ended by `eol`.
+    fn stashing(extra: &str, eol: &str) -> String {
+        [
+            "BEGIN:VCALENDAR",
+            "BEGIN:VTODO",
+            extra,
+            "END:VTODO",
+            "END:VCALENDAR",
+            "",
+        ]
+        .join(eol)
+    }
+
+    #[test]
+    fn an_unmanaged_line_round_trips_whatever_its_folds() {
+        let heads = [
+            "X-CUSTOM",
+            "CONTACT;LANGUAGE=fr",
+            "RELATED-TO;RELTYPE=PARENT;X-TITLE=\"Caf\u{e9}, Z\u{fc}rich\"",
+        ];
+
+        for head in heads {
+            for len in 0..=160 {
+                let line = format!("{head}:{}", sample(len));
+
+                for width in [1, 2, 3, 7, 74, 75, 76, usize::MAX] {
+                    for eol in ["\r\n", "\n"] {
+                        let doc = stashing(&folded(&line, width, eol), eol);
+                        let task = MsgraphTodoTask::from_ical(doc.as_bytes(), PARIS).unwrap();
+
+                        let stash = stash_lines(&task.single_value_extended_properties);
+                        assert_eq!(stash, [line.as_str()], "width {width}");
+
+                        let back = unfolded(&stored(task).to_ical(PARIS));
+                        assert!(back.contains(&line), "width {width}: {back:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1285,16 +1354,6 @@ mod tests {
     }
 
     #[test]
-    fn minted_attachments_are_not_written_back() {
-        let read = graph_task().to_ical(PARIS);
-        let task = MsgraphTodoTask::from_ical(read.as_bytes(), PARIS).unwrap();
-
-        let stash = stash_lines(&task.single_value_extended_properties);
-        assert_eq!(stash, ["UID:task-1", "CONTACT:Bob"]);
-        assert!(task.linked_resources.is_empty());
-    }
-
-    #[test]
     fn an_update_sends_what_changed() {
         let base = graph_task().to_ical(PARIS);
         let edited = base.replace("SUMMARY:Call the plumber", "SUMMARY:Call the plumber again");
@@ -1361,21 +1420,6 @@ mod tests {
     }
 
     #[test]
-    fn a_recurrence_without_a_date_is_stashed() {
-        let doc = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:6\r\nRRULE:FREQ=DAILY\r\n\
-            END:VTODO\r\nEND:VCALENDAR\r\n";
-
-        let task = MsgraphTodoTask::from_ical(doc.as_bytes(), PARIS).unwrap();
-
-        assert_eq!(task.recurrence, MsgraphField::Null);
-        assert!(
-            stash_lines(&task.single_value_extended_properties)
-                .contains(&String::from("RRULE:FREQ=DAILY"))
-        );
-        assert!(lines(&stored(task).to_ical(PARIS)).contains(&"RRULE:FREQ=DAILY"));
-    }
-
-    #[test]
     fn an_absolute_alarm_is_the_reminder_and_others_survive_whole() {
         let doc = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:7\r\n\
             BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:-PT15M\r\nDESCRIPTION:Soon\r\nEND:VALARM\r\n\
@@ -1397,47 +1441,6 @@ mod tests {
             "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:-PT15M\r\nDESCRIPTION:Soon\r\nEND:VALARM\r\n"
         ));
         assert!(read.contains("TRIGGER;VALUE=DATE-TIME:20261120T080000Z\r\n"));
-    }
-
-    /// A document whose VTODO holds `extra`, its lines ended by `eol`.
-    fn stashing(extra: &str, eol: &str) -> String {
-        [
-            "BEGIN:VCALENDAR",
-            "BEGIN:VTODO",
-            extra,
-            "END:VTODO",
-            "END:VCALENDAR",
-            "",
-        ]
-        .join(eol)
-    }
-
-    #[test]
-    fn an_unmanaged_line_round_trips_whatever_its_folds() {
-        let heads = [
-            "X-CUSTOM",
-            "CONTACT;LANGUAGE=fr",
-            "RELATED-TO;RELTYPE=PARENT;X-TITLE=\"Caf\u{e9}, Z\u{fc}rich\"",
-        ];
-
-        for head in heads {
-            for len in 0..=160 {
-                let line = format!("{head}:{}", sample(len));
-
-                for width in [1, 2, 3, 7, 74, 75, 76, usize::MAX] {
-                    for eol in ["\r\n", "\n"] {
-                        let doc = stashing(&folded(&line, width, eol), eol);
-                        let task = MsgraphTodoTask::from_ical(doc.as_bytes(), PARIS).unwrap();
-
-                        let stash = stash_lines(&task.single_value_extended_properties);
-                        assert_eq!(stash, [line.as_str()], "width {width}");
-
-                        let back = unfolded(&stored(task).to_ical(PARIS));
-                        assert!(back.contains(&line), "width {width}: {back:?}");
-                    }
-                }
-            }
-        }
     }
 
     #[test]

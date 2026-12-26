@@ -1,3 +1,5 @@
+//! # Contact folders
+//!
 //! Microsoft Graph contact folders (`users.contactFolders`): list,
 //! get, create, update, delete, list child folders.
 //!

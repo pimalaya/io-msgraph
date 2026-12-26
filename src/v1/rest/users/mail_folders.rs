@@ -1,3 +1,5 @@
+//! # Mail folders
+//!
 //! Microsoft Graph mail folders (`users.mailFolders`): list, get,
 //! create, update, delete, copy, move, list child folders.
 //!

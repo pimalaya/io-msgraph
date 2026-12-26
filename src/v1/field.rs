@@ -1,3 +1,5 @@
+//! # Tri-state fields
+//!
 //! Shared tri-state for the writable fields of Graph resources,
 //! distinguishing a field left out of a PATCH body from one explicitly
 //! cleared. See the update semantics at

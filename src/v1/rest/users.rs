@@ -1,3 +1,5 @@
+//! # Users
+//!
 //! Microsoft Graph user resource (`users`, or the `me` shortcut),
 //! including its mail folders, messages, the sendMail action, contact
 //! folders, contacts, calendars, events and To Do task lists.

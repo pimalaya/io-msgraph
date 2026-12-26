@@ -160,7 +160,7 @@ pub fn iana(windows: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::v1::rest::users::events::ical::windows_zones::{WINDOWS_ZONES, iana};
 
     #[test]
     fn the_table_is_sorted_for_the_binary_search() {

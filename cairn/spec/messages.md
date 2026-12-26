@@ -19,3 +19,6 @@ The To, Cc, Bcc and Reply-To lists of a message SHALL be tri-state: left out of 
 
 ### Requirement: An attachment over what one request takes is refused
 An attachment create whose content is over 3 MiB SHALL be refused with `InvalidRequest` before anything is sent, Graph taking a larger file through an upload session the crate does not model.
+
+### Requirement: A raw download is bounded
+`msgraph_message_get_raw` and `msgraph_attachment_get_raw` SHALL ask their exchange with io-http's default body bound, 256 MiB (`HTTP_DEFAULT_MAX_BODY_LEN`), the body held whole; `msgraph_send_bytes` SHALL take the bound of its caller as `max_body_len`.

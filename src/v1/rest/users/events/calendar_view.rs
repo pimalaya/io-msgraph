@@ -1,3 +1,5 @@
+//! # Event calendar view
+//!
 //! List the Microsoft Graph calendar view (`GET /me/calendarView` or
 //! `GET /me/calendars/{id}/calendarView`).
 //!
@@ -8,67 +10,51 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_serialize};
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        query::to_query_pairs,
-        rest::users::events::list::{MsgraphEventsListParams, MsgraphEventsListResponse},
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    rest::users::events::list::{MsgraphEventListParams, MsgraphEventListResponse},
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
 /// Lists a Microsoft Graph calendar view.
-pub struct MsgraphCalendarView {
-    send: MsgraphSend<MsgraphEventsListResponse>,
-}
+///
+/// Lists the view of the default calendar, or of `calendar` when given,
+/// between `start` and `end`, ISO 8601 date-times.
+pub async fn msgraph_calendar_view<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    user_id: &str,
+    calendar: Option<&str>,
+    start: &str,
+    end: &str,
+    params: &MsgraphEventListParams<'_>,
+) -> Result<MsgraphSendOutput<MsgraphEventListResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph calendar view");
+    trace!("calendar: {calendar:?}, start: {start}, end: {end}");
 
-impl MsgraphCalendarView {
-    /// Lists the view of the default calendar, or of `calendar` when given,
-    /// between `start` and `end`, ISO 8601 date-times.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        calendar: Option<&str>,
-        start: &str,
-        end: &str,
-        params: &MsgraphEventsListParams,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph calendar view");
-        trace!("calendar: {calendar:?}, start: {start}, end: {end}");
+    let user = user_path(user_id)?;
+    let path = match calendar {
+        Some(calendar) => format!("{user}/calendars/{}/calendarView", path_segment(calendar)?),
+        None => format!("{user}/calendarView"),
+    };
+    let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
+    url.query_pairs_mut()
+        .append_pair("startDateTime", start)
+        .append_pair("endDateTime", end)
+        .extend_pairs(http_query_serialize(params)?);
 
-        let user = user_path(user_id)?;
-        let path = match calendar {
-            Some(calendar) => format!("{user}/calendars/{}/calendarView", path_segment(calendar)?),
-            None => format!("{user}/calendarView"),
-        };
-        let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-        url.query_pairs_mut()
-            .append_pair("startDateTime", start)
-            .append_pair("endDateTime", end)
-            .extend_pairs(to_query_pairs(params));
+    let request = MsgraphRequest::get(http_auth, url);
 
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphCalendarView {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphEventsListResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("calendar view listed");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("calendar view listed");
+    trace!("out: {out:?}");
+    Ok(out)
 }

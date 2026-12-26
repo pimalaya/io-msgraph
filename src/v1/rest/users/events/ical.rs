@@ -67,7 +67,6 @@ use ical::{
     tree::{
         codec::Codec,
         cst::{IcalCst, IcalItem},
-        error::IcalParseError,
         line::IcalLine,
         param::{
             cn::CN, cutype::CUTYPE, fmttype::FMTTYPE, partstat::PARTSTAT, range::RANGE, role::ROLE,
@@ -156,6 +155,59 @@ const BUSY_STATUS: &str = "X-MICROSOFT-CDO-BUSYSTATUS";
 /// The HTML alternative description Outlook and Thunderbird exchange.
 const ALT_DESC: &str = "X-ALT-DESC";
 
+/// The class id that opens every Exchange global object id
+/// ([MS-OXOCAL] §2.2.1.27, `PidLidGlobalObjectId`), hex-encoded.
+const GLOBAL_OBJECT_ID_CLASS: &str = "040000008200E00074C5B7101A82E008";
+
+/// The marker of a global object id that wraps an iCalendar UID Exchange
+/// did not mint ([MS-OXCICAL] §2.1.3.1.1.20.26).
+const VCAL_UID_MARKER: &[u8] = b"vCal-Uid\x01\x00\x00\x00";
+
+/// An iCalendar document that cannot become a Graph event.
+#[derive(Debug)]
+pub enum MsgraphEventIcalError {
+    /// The document does not parse.
+    Parse(Box<dyn core::error::Error + Send + Sync>),
+    /// The document holds no VEVENT.
+    NoEvent,
+    /// The document holds a component Graph does not model.
+    NotAnEvent(String),
+    /// The VEVENT starts neither on a date, in UTC nor in a named zone.
+    NoZonedStart,
+    /// The VEVENT has a DTEND or a DURATION that gives no end.
+    NoEnd,
+    /// The RRULE has no Graph recurrence pattern.
+    UnsupportedRecurrence(String),
+    /// The projected event does not reshape through JSON.
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for MsgraphEventIcalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(err) => write!(f, "Invalid iCalendar: {err}"),
+            Self::NoEvent => write!(f, "The iCalendar contents carry no VEVENT"),
+            Self::NotAnEvent(name) => {
+                write!(
+                    f,
+                    "Microsoft Graph models no {name}: its calendars hold events only"
+                )
+            }
+            Self::NoZonedStart => write!(
+                f,
+                "Microsoft Graph needs a DTSTART that is a date, in UTC, or in a named zone"
+            ),
+            Self::NoEnd => write!(f, "The VEVENT has a DTEND or a DURATION that gives no end"),
+            Self::UnsupportedRecurrence(rule) => {
+                write!(f, "Microsoft Graph cannot hold the recurrence `{rule}`")
+            }
+            Self::Json(err) => write!(f, "Cannot shape the Graph event body: {err}"),
+        }
+    }
+}
+
+impl core::error::Error for MsgraphEventIcalError {}
+
 impl MsgraphEvent {
     /// Projects a lone event or a series master onto a fresh VCALENDAR
     /// document.
@@ -211,7 +263,8 @@ impl MsgraphEvent {
     /// The exceptions of a series are not read: Graph takes each through
     /// its instance ([`MsgraphEventSeries`]).
     pub fn from_ical(contents: &[u8]) -> Result<Self, MsgraphEventIcalError> {
-        let calendar = IcalCst::parse(contents).map_err(MsgraphEventIcalError::Parse)?;
+        let calendar =
+            IcalCst::parse(contents).map_err(|err| MsgraphEventIcalError::Parse(Box::new(err)))?;
         project(find_vevent(&calendar, |vevent| {
             !has_prop(vevent, "RECURRENCE-ID")
         })?)
@@ -272,7 +325,8 @@ impl MsgraphEvent {
         base: &[u8],
     ) -> Result<Option<Self>, MsgraphEventIcalError> {
         let occurrence = |contents| {
-            let calendar = IcalCst::parse(contents).map_err(MsgraphEventIcalError::Parse)?;
+            let calendar = IcalCst::parse(contents)
+                .map_err(|err| MsgraphEventIcalError::Parse(Box::new(err)))?;
             project(find_vevent(&calendar, |_| true)?)
         };
 
@@ -540,51 +594,6 @@ pub enum MsgraphEventInstanceAction {
     Update(Box<MsgraphEvent>),
 }
 
-/// An iCalendar document that cannot become a Graph event.
-#[derive(Debug)]
-pub enum MsgraphEventIcalError {
-    /// The document does not parse.
-    Parse(IcalParseError),
-    /// The document holds no VEVENT.
-    NoEvent,
-    /// The document holds a component Graph does not model.
-    NotAnEvent(String),
-    /// The VEVENT starts neither on a date, in UTC nor in a named zone.
-    NoZonedStart,
-    /// The VEVENT has a DTEND or a DURATION that gives no end.
-    NoEnd,
-    /// The RRULE has no Graph recurrence pattern.
-    UnsupportedRecurrence(String),
-    /// The projected event does not reshape through JSON.
-    Json(serde_json::Error),
-}
-
-impl fmt::Display for MsgraphEventIcalError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Parse(err) => write!(f, "Invalid iCalendar: {err}"),
-            Self::NoEvent => write!(f, "The iCalendar contents carry no VEVENT"),
-            Self::NotAnEvent(name) => {
-                write!(
-                    f,
-                    "Microsoft Graph models no {name}: its calendars hold events only"
-                )
-            }
-            Self::NoZonedStart => write!(
-                f,
-                "Microsoft Graph needs a DTSTART that is a date, in UTC, or in a named zone"
-            ),
-            Self::NoEnd => write!(f, "The VEVENT has a DTEND or a DURATION that gives no end"),
-            Self::UnsupportedRecurrence(rule) => {
-                write!(f, "Microsoft Graph cannot hold the recurrence `{rule}`")
-            }
-            Self::Json(err) => write!(f, "Cannot shape the Graph event body: {err}"),
-        }
-    }
-}
-
-impl core::error::Error for MsgraphEventIcalError {}
-
 /// When an occurrence of a series originally starts: its date in an
 /// all-day series, its instant otherwise.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -781,7 +790,8 @@ fn instance_changes(
     contents: &[u8],
     base: Option<&[u8]>,
 ) -> Result<(Vec<MsgraphEventInstanceChange>, Vec<String>), MsgraphEventIcalError> {
-    let calendar = IcalCst::parse(contents).map_err(MsgraphEventIcalError::Parse)?;
+    let calendar =
+        IcalCst::parse(contents).map_err(|err| MsgraphEventIcalError::Parse(Box::new(err)))?;
     let master = find_vevent(&calendar, |vevent| !has_prop(vevent, "RECURRENCE-ID"))?;
     let start = find_prop(master, "DTSTART")
         .and_then(boundary)
@@ -791,7 +801,8 @@ fn instance_changes(
     let mut document = Exceptions::read(&calendar, &start)?;
     let held = match base {
         Some(base) => {
-            let calendar = IcalCst::parse(base).map_err(MsgraphEventIcalError::Parse)?;
+            let calendar =
+                IcalCst::parse(base).map_err(|err| MsgraphEventIcalError::Parse(Box::new(err)))?;
             Exceptions::read(&calendar, &start)?
         }
         None => Exceptions::default(),
@@ -2421,14 +2432,6 @@ pub(crate) fn importance_from_ical(value: &str) -> Option<MsgraphImportance> {
     }
 }
 
-/// The class id that opens every Exchange global object id
-/// ([MS-OXOCAL] §2.2.1.27, `PidLidGlobalObjectId`), hex-encoded.
-const GLOBAL_OBJECT_ID_CLASS: &str = "040000008200E00074C5B7101A82E008";
-
-/// The marker of a global object id that wraps an iCalendar UID Exchange
-/// did not mint ([MS-OXCICAL] §2.1.3.1.1.20.26).
-const VCAL_UID_MARKER: &[u8] = b"vCal-Uid\x01\x00\x00\x00";
-
 /// The iCalendar UID of a Graph `iCalUId`.
 ///
 /// An invitation Exchange took in by mail is filed under its global object
@@ -2467,8 +2470,21 @@ fn unwrap_global_object_id(ical_uid: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::v1::rest::users::{contacts::tests::*, messages::MsgraphRecipient};
+    use crate::v1::{
+        field::MsgraphField,
+        rest::users::{
+            contacts::{MsgraphSingleValueExtendedProperty, tests::*},
+            events::{
+                MsgraphAttendee, MsgraphAttendeeType, MsgraphDateTimeTimeZone, MsgraphDayOfWeek,
+                MsgraphEvent, MsgraphEventType, MsgraphFreeBusyStatus, MsgraphPatternedRecurrence,
+                MsgraphRecurrencePattern, MsgraphRecurrencePatternType, MsgraphRecurrenceRange,
+                MsgraphRecurrenceRangeType, MsgraphResponseStatus, MsgraphResponseType,
+                MsgraphWeekIndex, ical::*,
+            },
+            messages::{MsgraphBodyType, MsgraphEmailAddress, MsgraphItemBody, MsgraphRecipient},
+        },
+    };
+    use jiff::{Span, Timestamp, tz::TimeZone};
 
     /// A weekly series in a Windows-named zone, as Outlook creates one.
     fn master() -> MsgraphEvent {
@@ -2526,21 +2542,343 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_stashed_alarm_reads_back_whole() {
-        let doc = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\n\
-            DTSTART:20261120T090000Z\r\nDTEND:20261120T100000Z\r\nSUMMARY:Review\r\n\
-            BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n\
-            BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT1H\r\nSUMMARY:Soon\r\nEND:VALARM\r\n\
-            END:VEVENT\r\nEND:VCALENDAR\r\n";
+    /// A document whose VEVENT holds `extra`, its lines ended by `eol`.
+    fn stashing(extra: &[u8], eol: &str) -> Vec<u8> {
+        let head = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "BEGIN:VEVENT",
+            "DTSTART:20261120T090000Z",
+            "DTEND:20261120T100000Z",
+            "",
+        ]
+        .join(eol);
+        let tail = ["", "END:VEVENT", "END:VCALENDAR", ""].join(eol);
 
-        let ical = MsgraphEvent::from_ical(doc.as_bytes()).unwrap().to_ical();
-
-        assert!(ical.contains(
-            "SUMMARY:Review\r\nBEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT1H\r\nSUMMARY:Soon\r\n\
-             END:VALARM\r\n"
-        ));
+        [head.as_bytes(), extra, tail.as_bytes()].concat()
     }
+
+    /// The heads of lines the projection does not manage.
+    const UNMANAGED: [&str; 3] = [
+        "X-CUSTOM",
+        "COMMENT;LANGUAGE=fr",
+        "X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-TITLE=\"Caf\u{e9}, Z\u{fc}rich\"",
+    ];
+
+    #[test]
+    fn an_unmanaged_line_round_trips_whatever_its_folds() {
+        for head in UNMANAGED {
+            for len in 0..=160 {
+                let line = format!("{head}:{}", sample(len));
+
+                for width in [1, 2, 3, 7, 74, 75, 76, usize::MAX] {
+                    for eol in ["\r\n", "\n"] {
+                        let doc = stashing(folded(&line, width, eol).as_bytes(), eol);
+                        let event = MsgraphEvent::from_ical(&doc).unwrap();
+
+                        let stash = stash_lines(&event.single_value_extended_properties);
+                        assert_eq!(stash, [line.as_str()], "width {width}");
+
+                        let back = unfolded(&event.to_ical());
+                        assert!(back.contains(&line), "width {width}: {back:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stashed_alarm_keeps_its_folded_lines() {
+        let description = format!("DESCRIPTION:{}", sample(120));
+        let alarm = [
+            "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM",
+            "BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT1H",
+            &folded(&description, 75, "\r\n"),
+            "END:VALARM",
+        ]
+        .join("\r\n");
+
+        let event = MsgraphEvent::from_ical(&stashing(alarm.as_bytes(), "\r\n")).unwrap();
+
+        let stash = stash_lines(&event.single_value_extended_properties);
+        assert!(stash.contains(&description), "{stash:?}");
+
+        let back = unfolded(&event.to_ical()).join("\r\n");
+        let whole =
+            format!("BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT1H\r\n{description}\r\nEND:VALARM");
+        assert!(back.contains(&whole), "{back}");
+    }
+
+    /// A start at `local` in `zone`.
+    fn starting(local: &str, zone: &str) -> Boundary {
+        Boundary {
+            local: local.parse().unwrap(),
+            all_day: false,
+            zone: zone.into(),
+        }
+    }
+
+    #[test]
+    fn an_until_ends_on_its_date_in_the_series_zone() {
+        let end = |start: &Boundary, until: &str| {
+            let rule = format!("FREQ=DAILY;UNTIL={until}");
+            recurrence(&rule, start).unwrap().range.end_date
+        };
+
+        // NOTE: the end of 31 December in New York is 1 January in UTC.
+        for zone in ["America/New_York", "Eastern Standard Time"] {
+            let evening = starting("2026-12-01T20:00:00", zone);
+            assert_eq!(
+                end(&evening, "20270101T045959Z").as_deref(),
+                Some("2026-12-31"),
+                "{zone}"
+            );
+        }
+
+        // NOTE: 01:00 on 10 January in Tokyo is 9 January in UTC.
+        let morning = starting("2026-01-01T01:00:00", "Asia/Tokyo");
+        assert_eq!(
+            end(&morning, "20260109T160000Z").as_deref(),
+            Some("2026-01-10")
+        );
+
+        let evening = starting("2026-12-01T20:00:00", "America/New_York");
+        assert_eq!(end(&evening, "20261231").as_deref(), Some("2026-12-31"));
+        assert_eq!(
+            end(&evening, "20261231T200000").as_deref(),
+            Some("2026-12-31")
+        );
+
+        let written = recurrence("FREQ=DAILY;UNTIL=20270101T045959Z", &evening).unwrap();
+        assert_eq!(
+            rrule(&written, None, false).as_deref(),
+            Some("FREQ=DAILY;UNTIL=20270101T045959Z")
+        );
+    }
+
+    #[test]
+    fn a_rule_graph_would_only_approximate_is_refused() {
+        let monday = starting("2026-03-02T09:00:00", "Europe/Paris");
+
+        for rule in [
+            "FREQ=DAILY;BYMONTH=1",
+            "FREQ=DAILY;BYMONTHDAY=1",
+            "FREQ=WEEKLY;BYMONTH=1",
+            "FREQ=WEEKLY;BYDAY=MO,MO",
+            "FREQ=MONTHLY;BYMONTH=3;BYMONTHDAY=1",
+            "FREQ=MONTHLY;BYDAY=1MO,3MO",
+            "FREQ=MONTHLY;BYDAY=MO,2TU",
+            "FREQ=MONTHLY;BYDAY=2TU,2WE",
+            "FREQ=MONTHLY;BYDAY=1MO;BYSETPOS=1",
+            "FREQ=MONTHLY;BYSETPOS=1;BYDAY=1MO",
+            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1;BYMONTHDAY=2",
+            "FREQ=YEARLY;BYMONTHDAY=15",
+            "FREQ=YEARLY;BYDAY=1MO",
+            "FREQ=YEARLY;BYDAY=MO;BYSETPOS=1",
+        ] {
+            assert!(
+                matches!(
+                    recurrence(rule, &monday),
+                    Err(MsgraphEventIcalError::UnsupportedRecurrence(refused)) if refused == rule
+                ),
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_graph_holds_exactly_is_taken() {
+        let monday = starting("2026-03-02T09:00:00", "Europe/Paris");
+        let pattern = |rule: &str| recurrence(rule, &monday).unwrap().pattern;
+
+        let relative = pattern("FREQ=MONTHLY;BYDAY=2TU");
+        assert_eq!(
+            relative.pattern_type,
+            Some(MsgraphRecurrencePatternType::RelativeMonthly)
+        );
+        assert_eq!(relative.index, Some(MsgraphWeekIndex::Second));
+        assert_eq!(relative.days_of_week, [MsgraphDayOfWeek::Tuesday]);
+
+        let last = pattern("FREQ=MONTHLY;BYSETPOS=-1;BYDAY=MO,TU,WE,TH,FR");
+        assert_eq!(last.index, Some(MsgraphWeekIndex::Last));
+        assert_eq!(last.days_of_week.len(), 5);
+
+        let monthly = pattern("FREQ=MONTHLY");
+        assert_eq!((monthly.day_of_month, monthly.month), (Some(2), None));
+
+        for rule in ["FREQ=YEARLY", "FREQ=YEARLY;BYMONTH=3"] {
+            let yearly = pattern(rule);
+            assert_eq!(
+                yearly.pattern_type,
+                Some(MsgraphRecurrencePatternType::AbsoluteYearly)
+            );
+            assert_eq!((yearly.day_of_month, yearly.month), (Some(2), Some(3)));
+        }
+
+        let yearly = pattern("FREQ=YEARLY;BYMONTH=5;BYMONTHDAY=15");
+        assert_eq!((yearly.day_of_month, yearly.month), (Some(15), Some(5)));
+
+        let relative = pattern("FREQ=YEARLY;BYMONTH=5;BYDAY=2SU");
+        assert_eq!(
+            relative.pattern_type,
+            Some(MsgraphRecurrencePatternType::RelativeYearly)
+        );
+        assert_eq!((relative.day_of_month, relative.month), (None, Some(5)));
+
+        // NOTE: every spelling the projection writes reads back as written.
+        for rule in [
+            "FREQ=DAILY;INTERVAL=2",
+            "FREQ=WEEKLY;BYDAY=MO,FR;WKST=SU;COUNT=10",
+            "FREQ=MONTHLY;BYMONTHDAY=2",
+            "FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=2",
+            "FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=2",
+            "FREQ=YEARLY;BYMONTH=3;BYDAY=MO;BYSETPOS=-1",
+        ] {
+            let read = recurrence(rule, &monday).unwrap();
+            assert_eq!(rrule(&read, None, false).as_deref(), Some(rule));
+        }
+    }
+
+    #[test]
+    fn the_join_link_of_an_online_meeting_is_minted_read_only() {
+        let mut event = master();
+        event.online_meeting = Some(crate::v1::rest::users::events::MsgraphOnlineMeetingInfo {
+            join_url: Some("https://teams.x.org/l/1".into()),
+        });
+        // NOTE: a stash written before the property was minted.
+        event.single_value_extended_properties =
+            MsgraphField::Set(vec![MsgraphSingleValueExtendedProperty {
+                id: MSGRAPH_EVENT_STASH_ID.into(),
+                value: "X-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.x.org/l/0".into(),
+            }]);
+        let ical = event.to_ical();
+
+        assert!(
+            ical.contains("CONFERENCE;VALUE=URI;FEATURE=AUDIO,VIDEO:https://teams.x.org/l/1\r\n"),
+            "{ical}"
+        );
+        assert!(!ical.contains("SKYPETEAMS"), "{ical}");
+        assert!(!ical.contains("teams.x.org/l/0"), "{ical}");
+
+        let back = MsgraphEvent::from_ical(ical.as_bytes()).unwrap();
+        assert!(back.online_meeting.is_none());
+        assert!(back.is_online_meeting.is_unset());
+        assert!(
+            !stash_lines(&back.single_value_extended_properties)
+                .iter()
+                .any(|line| line.contains("CONFERENCE") || line.contains("SKYPETEAMS")),
+            "{back:?}"
+        );
+    }
+
+    #[test]
+    fn an_online_meeting_asked_for_sets_is_online_meeting_once() {
+        let base = master().to_ical();
+        let asked = base.replace(
+            "SUMMARY:Stand-up\r\n",
+            "SUMMARY:Stand-up\r\nX-PIMDIR-ONLINE-MEETING:TRUE\r\n",
+        );
+        assert_ne!(asked, base);
+
+        let created = MsgraphEvent::from_ical(asked.as_bytes()).unwrap();
+        assert_eq!(created.is_online_meeting, MsgraphField::Set(true));
+        assert!(
+            !stash_lines(&created.single_value_extended_properties)
+                .iter()
+                .any(|line| line.contains("ONLINE-MEETING")),
+            "{created:?}"
+        );
+        let body = serde_json::to_value(&created).unwrap();
+        assert_eq!(body["isOnlineMeeting"], true);
+
+        let patch = MsgraphEvent::update_from_ical(asked.as_bytes(), base.as_bytes()).unwrap();
+        assert_eq!(patch.is_online_meeting, MsgraphField::Set(true));
+
+        // NOTE: a later edit of a document still asking leaves it alone.
+        let edited = asked.replace("SUMMARY:Stand-up", "SUMMARY:Daily");
+        let patch = MsgraphEvent::update_from_ical(edited.as_bytes(), asked.as_bytes()).unwrap();
+        assert!(patch.is_online_meeting.is_unset());
+
+        let declined = base.replace(
+            "SUMMARY:Stand-up\r\n",
+            "SUMMARY:Stand-up\r\nX-PIMDIR-ONLINE-MEETING:FALSE\r\n",
+        );
+        let event = MsgraphEvent::from_ical(declined.as_bytes()).unwrap();
+        assert!(event.is_online_meeting.is_unset());
+        let body = serde_json::to_value(&event).unwrap();
+        assert!(body.get("isOnlineMeeting").is_none());
+    }
+
+    #[test]
+    fn an_html_body_reads_as_the_text_it_shows() {
+        let styled = "<html><head><title>t</title><style>p {margin:0}</style></head>\
+            <body><script>var a = 1 > 0;</script><p>Hi</p><p>there</p></body></html>";
+        assert_eq!(strip_html(styled), "Hi\nthere");
+
+        assert_eq!(
+            strip_html("<div>line one<br>\r\nline two<BR/>line three</div>"),
+            "line one\nline two\nline three"
+        );
+        assert_eq!(strip_html("a<!-- b > c -->d"), "ad");
+
+        // NOTE: one pass, so the text `&lt;` does not turn into a `<`.
+        assert_eq!(strip_html("&amp;lt; &amp;amp; &lt;b&gt;"), "&lt; &amp; <b>");
+        assert_eq!(
+            strip_html("&quot;caf&#233;&#x20AC;&apos; a&nbsp;b&#160;c"),
+            "\"caf\u{e9}\u{20ac}' a b c"
+        );
+        assert_eq!(
+            strip_html("R&D & co; &bogus; &#xD800; &"),
+            "R&D & co; &bogus; &#xD800; &"
+        );
+    }
+
+    #[test]
+    fn a_series_reads_back_with_its_recurrence() {
+        let event = MsgraphEvent::from_ical(master().to_ical().as_bytes()).unwrap();
+
+        assert_eq!(
+            event.subject.as_option().map(String::as_str),
+            Some("Stand-up")
+        );
+        let start = event.start.as_option().unwrap();
+        assert_eq!(start.date_time, "2026-08-14T09:00:00");
+        assert_eq!(start.time_zone.as_deref(), Some("Europe/Paris"));
+
+        let recurrence = event.recurrence.as_option().unwrap();
+        assert_eq!(
+            recurrence.pattern.pattern_type,
+            Some(MsgraphRecurrencePatternType::Weekly)
+        );
+        assert_eq!(
+            recurrence.pattern.days_of_week,
+            [MsgraphDayOfWeek::Monday, MsgraphDayOfWeek::Friday]
+        );
+        assert_eq!(recurrence.range.number_of_occurrences, Some(10));
+        assert_eq!(recurrence.range.start_date.as_deref(), Some("2026-08-14"));
+        assert_eq!(
+            event.show_as.as_option(),
+            Some(&MsgraphFreeBusyStatus::Tentative)
+        );
+        assert_eq!(event.reminder_minutes_before_start.as_option(), Some(&15));
+        assert_eq!(event.attendees.as_option().map(Vec::len), Some(1));
+        // NOTE: minted from the cancelled occurrence, not stashed.
+        assert!(
+            !stash_lines(&event.single_value_extended_properties)
+                .iter()
+                .any(|line| line.starts_with("EXDATE")),
+            "{:?}",
+            stash_lines(&event.single_value_extended_properties)
+        );
+    }
+
+    /// A Google invitation as Microsoft 365 filed it, seen live: its global
+    /// object id wraps the organizer's UID.
+    const WRAPPED: &str = "040000008200E00074C5B7101A82E00800000000000000000000000000000000000000002D0000007643616C2D556964010000006D6F612D393839663030616435646236393839663030616435646236406D6F6100";
+
+    /// The heads of lines the projection does not manage.
+    /// The EXDATE of the 25 November occurrence.
+    const EXDATE: &str = "EXDATE;TZID=Europe/Paris:20261125T140000\r\n";
 
     #[test]
     fn a_windows_zoned_series_projects_with_its_rule_and_zone() {
@@ -2592,7 +2930,7 @@ mod tests {
         let exception = MsgraphEvent {
             id: "EX1".into(),
             ical_uid: Some("other".into()),
-            event_type: Some(crate::v1::rest::users::events::MsgraphEventType::Exception),
+            event_type: Some(MsgraphEventType::Exception),
             series_master_id: Some("SM1".into()),
             // NOTE: 07:00 UTC is 09:00 in Paris in summer.
             original_start: Some("2026-08-17T07:00:00Z".into()),
@@ -2614,10 +2952,6 @@ mod tests {
         );
         assert_eq!(ical.matches("RRULE:FREQ=WEEKLY").count(), 1, "{ical}");
     }
-
-    /// A Google invitation as Microsoft 365 filed it, seen live: its global
-    /// object id wraps the organizer's UID.
-    const WRAPPED: &str = "040000008200E00074C5B7101A82E00800000000000000000000000000000000000000002D0000007643616C2D556964010000006D6F612D393839663030616435646236393839663030616435646236406D6F6100";
 
     #[test]
     fn a_global_object_id_gives_back_the_uid_it_wraps() {
@@ -2644,7 +2978,7 @@ mod tests {
         let exception = MsgraphEvent {
             id: "EX1".into(),
             ical_uid: Some(WRAPPED.into()),
-            event_type: Some(crate::v1::rest::users::events::MsgraphEventType::Exception),
+            event_type: Some(MsgraphEventType::Exception),
             series_master_id: Some("SM1".into()),
             original_start: Some("2026-08-17T07:00:00Z".into()),
             ..Default::default()
@@ -2710,45 +3044,6 @@ mod tests {
         assert_eq!(
             back.start.as_option().map(|start| start.date_time.as_str()),
             Some("2026-08-14T00:00:00")
-        );
-    }
-
-    #[test]
-    fn a_series_reads_back_with_its_recurrence() {
-        let event = MsgraphEvent::from_ical(master().to_ical().as_bytes()).unwrap();
-
-        assert_eq!(
-            event.subject.as_option().map(String::as_str),
-            Some("Stand-up")
-        );
-        let start = event.start.as_option().unwrap();
-        assert_eq!(start.date_time, "2026-08-14T09:00:00");
-        assert_eq!(start.time_zone.as_deref(), Some("Europe/Paris"));
-
-        let recurrence = event.recurrence.as_option().unwrap();
-        assert_eq!(
-            recurrence.pattern.pattern_type,
-            Some(MsgraphRecurrencePatternType::Weekly)
-        );
-        assert_eq!(
-            recurrence.pattern.days_of_week,
-            [MsgraphDayOfWeek::Monday, MsgraphDayOfWeek::Friday]
-        );
-        assert_eq!(recurrence.range.number_of_occurrences, Some(10));
-        assert_eq!(recurrence.range.start_date.as_deref(), Some("2026-08-14"));
-        assert_eq!(
-            event.show_as.as_option(),
-            Some(&MsgraphFreeBusyStatus::Tentative)
-        );
-        assert_eq!(event.reminder_minutes_before_start.as_option(), Some(&15));
-        assert_eq!(event.attendees.as_option().map(Vec::len), Some(1));
-        // NOTE: minted from the cancelled occurrence, not stashed.
-        assert!(
-            !stash_lines(&event.single_value_extended_properties)
-                .iter()
-                .any(|line| line.starts_with("EXDATE")),
-            "{:?}",
-            stash_lines(&event.single_value_extended_properties)
         );
     }
 
@@ -3057,51 +3352,6 @@ mod tests {
         assert!(back.contains("X-CUSTOM;X-P=1:kept\r\n"), "{back}");
     }
 
-    /// A document whose VEVENT holds `extra`, its lines ended by `eol`.
-    fn stashing(extra: &[u8], eol: &str) -> Vec<u8> {
-        let head = [
-            "BEGIN:VCALENDAR",
-            "VERSION:2.0",
-            "BEGIN:VEVENT",
-            "DTSTART:20261120T090000Z",
-            "DTEND:20261120T100000Z",
-            "",
-        ]
-        .join(eol);
-        let tail = ["", "END:VEVENT", "END:VCALENDAR", ""].join(eol);
-
-        [head.as_bytes(), extra, tail.as_bytes()].concat()
-    }
-
-    /// The heads of lines the projection does not manage.
-    const UNMANAGED: [&str; 3] = [
-        "X-CUSTOM",
-        "COMMENT;LANGUAGE=fr",
-        "X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-TITLE=\"Caf\u{e9}, Z\u{fc}rich\"",
-    ];
-
-    #[test]
-    fn an_unmanaged_line_round_trips_whatever_its_folds() {
-        for head in UNMANAGED {
-            for len in 0..=160 {
-                let line = format!("{head}:{}", sample(len));
-
-                for width in [1, 2, 3, 7, 74, 75, 76, usize::MAX] {
-                    for eol in ["\r\n", "\n"] {
-                        let doc = stashing(folded(&line, width, eol).as_bytes(), eol);
-                        let event = MsgraphEvent::from_ical(&doc).unwrap();
-
-                        let stash = stash_lines(&event.single_value_extended_properties);
-                        assert_eq!(stash, [line.as_str()], "width {width}");
-
-                        let back = unfolded(&event.to_ical());
-                        assert!(back.contains(&line), "width {width}: {back:?}");
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn a_fold_inside_a_character_is_stashed_whole() {
         let line = format!("X-CUSTOM:{}", sample(120));
@@ -3169,28 +3419,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stashed_alarm_keeps_its_folded_lines() {
-        let description = format!("DESCRIPTION:{}", sample(120));
-        let alarm = [
-            "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM",
-            "BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT1H",
-            &folded(&description, 75, "\r\n"),
-            "END:VALARM",
-        ]
-        .join("\r\n");
-
-        let event = MsgraphEvent::from_ical(&stashing(alarm.as_bytes(), "\r\n")).unwrap();
-
-        let stash = stash_lines(&event.single_value_extended_properties);
-        assert!(stash.contains(&description), "{stash:?}");
-
-        let back = unfolded(&event.to_ical()).join("\r\n");
-        let whole =
-            format!("BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT1H\r\n{description}\r\nEND:VALARM");
-        assert!(back.contains(&whole), "{back}");
-    }
-
-    #[test]
     fn a_weekday_that_is_not_ascii_is_refused() {
         for day in ["\u{e9}", "\u{e9}a", "\u{20ac}", "1\u{20ac}", "M\u{e9}"] {
             let rule = format!("FREQ=WEEKLY;BYDAY={day}");
@@ -3200,136 +3428,6 @@ mod tests {
                 MsgraphEvent::from_ical(&doc),
                 Err(MsgraphEventIcalError::UnsupportedRecurrence(refused)) if refused == rule
             ));
-        }
-    }
-
-    /// A start at `local` in `zone`.
-    fn starting(local: &str, zone: &str) -> Boundary {
-        Boundary {
-            local: local.parse().unwrap(),
-            all_day: false,
-            zone: zone.into(),
-        }
-    }
-
-    #[test]
-    fn an_until_ends_on_its_date_in_the_series_zone() {
-        let end = |start: &Boundary, until: &str| {
-            let rule = format!("FREQ=DAILY;UNTIL={until}");
-            recurrence(&rule, start).unwrap().range.end_date
-        };
-
-        // NOTE: the end of 31 December in New York is 1 January in UTC.
-        for zone in ["America/New_York", "Eastern Standard Time"] {
-            let evening = starting("2026-12-01T20:00:00", zone);
-            assert_eq!(
-                end(&evening, "20270101T045959Z").as_deref(),
-                Some("2026-12-31"),
-                "{zone}"
-            );
-        }
-
-        // NOTE: 01:00 on 10 January in Tokyo is 9 January in UTC.
-        let morning = starting("2026-01-01T01:00:00", "Asia/Tokyo");
-        assert_eq!(
-            end(&morning, "20260109T160000Z").as_deref(),
-            Some("2026-01-10")
-        );
-
-        let evening = starting("2026-12-01T20:00:00", "America/New_York");
-        assert_eq!(end(&evening, "20261231").as_deref(), Some("2026-12-31"));
-        assert_eq!(
-            end(&evening, "20261231T200000").as_deref(),
-            Some("2026-12-31")
-        );
-
-        let written = recurrence("FREQ=DAILY;UNTIL=20270101T045959Z", &evening).unwrap();
-        assert_eq!(
-            rrule(&written, None, false).as_deref(),
-            Some("FREQ=DAILY;UNTIL=20270101T045959Z")
-        );
-    }
-
-    #[test]
-    fn a_rule_graph_would_only_approximate_is_refused() {
-        let monday = starting("2026-03-02T09:00:00", "Europe/Paris");
-
-        for rule in [
-            "FREQ=DAILY;BYMONTH=1",
-            "FREQ=DAILY;BYMONTHDAY=1",
-            "FREQ=WEEKLY;BYMONTH=1",
-            "FREQ=WEEKLY;BYDAY=MO,MO",
-            "FREQ=MONTHLY;BYMONTH=3;BYMONTHDAY=1",
-            "FREQ=MONTHLY;BYDAY=1MO,3MO",
-            "FREQ=MONTHLY;BYDAY=MO,2TU",
-            "FREQ=MONTHLY;BYDAY=2TU,2WE",
-            "FREQ=MONTHLY;BYDAY=1MO;BYSETPOS=1",
-            "FREQ=MONTHLY;BYSETPOS=1;BYDAY=1MO",
-            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1;BYMONTHDAY=2",
-            "FREQ=YEARLY;BYMONTHDAY=15",
-            "FREQ=YEARLY;BYDAY=1MO",
-            "FREQ=YEARLY;BYDAY=MO;BYSETPOS=1",
-        ] {
-            assert!(
-                matches!(
-                    recurrence(rule, &monday),
-                    Err(MsgraphEventIcalError::UnsupportedRecurrence(refused)) if refused == rule
-                ),
-                "{rule}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_rule_graph_holds_exactly_is_taken() {
-        let monday = starting("2026-03-02T09:00:00", "Europe/Paris");
-        let pattern = |rule: &str| recurrence(rule, &monday).unwrap().pattern;
-
-        let relative = pattern("FREQ=MONTHLY;BYDAY=2TU");
-        assert_eq!(
-            relative.pattern_type,
-            Some(MsgraphRecurrencePatternType::RelativeMonthly)
-        );
-        assert_eq!(relative.index, Some(MsgraphWeekIndex::Second));
-        assert_eq!(relative.days_of_week, [MsgraphDayOfWeek::Tuesday]);
-
-        let last = pattern("FREQ=MONTHLY;BYSETPOS=-1;BYDAY=MO,TU,WE,TH,FR");
-        assert_eq!(last.index, Some(MsgraphWeekIndex::Last));
-        assert_eq!(last.days_of_week.len(), 5);
-
-        let monthly = pattern("FREQ=MONTHLY");
-        assert_eq!((monthly.day_of_month, monthly.month), (Some(2), None));
-
-        for rule in ["FREQ=YEARLY", "FREQ=YEARLY;BYMONTH=3"] {
-            let yearly = pattern(rule);
-            assert_eq!(
-                yearly.pattern_type,
-                Some(MsgraphRecurrencePatternType::AbsoluteYearly)
-            );
-            assert_eq!((yearly.day_of_month, yearly.month), (Some(2), Some(3)));
-        }
-
-        let yearly = pattern("FREQ=YEARLY;BYMONTH=5;BYMONTHDAY=15");
-        assert_eq!((yearly.day_of_month, yearly.month), (Some(15), Some(5)));
-
-        let relative = pattern("FREQ=YEARLY;BYMONTH=5;BYDAY=2SU");
-        assert_eq!(
-            relative.pattern_type,
-            Some(MsgraphRecurrencePatternType::RelativeYearly)
-        );
-        assert_eq!((relative.day_of_month, relative.month), (None, Some(5)));
-
-        // NOTE: every spelling the projection writes reads back as written.
-        for rule in [
-            "FREQ=DAILY;INTERVAL=2",
-            "FREQ=WEEKLY;BYDAY=MO,FR;WKST=SU;COUNT=10",
-            "FREQ=MONTHLY;BYMONTHDAY=2",
-            "FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=2",
-            "FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=2",
-            "FREQ=YEARLY;BYMONTH=3;BYDAY=MO;BYSETPOS=-1",
-        ] {
-            let read = recurrence(rule, &monday).unwrap();
-            assert_eq!(rrule(&read, None, false).as_deref(), Some(rule));
         }
     }
 
@@ -3365,76 +3463,6 @@ mod tests {
             with("DTSTART:20261225T090000Z\r\nDTEND:20261225T100000\r\n"),
             Err(MsgraphEventIcalError::NoEnd)
         ));
-    }
-
-    #[test]
-    fn the_join_link_of_an_online_meeting_is_minted_read_only() {
-        let mut event = master();
-        event.online_meeting = Some(crate::v1::rest::users::events::MsgraphOnlineMeetingInfo {
-            join_url: Some("https://teams.x.org/l/1".into()),
-        });
-        // NOTE: a stash written before the property was minted.
-        event.single_value_extended_properties =
-            MsgraphField::Set(vec![MsgraphSingleValueExtendedProperty {
-                id: MSGRAPH_EVENT_STASH_ID.into(),
-                value: "X-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.x.org/l/0".into(),
-            }]);
-        let ical = event.to_ical();
-
-        assert!(
-            ical.contains("CONFERENCE;VALUE=URI;FEATURE=AUDIO,VIDEO:https://teams.x.org/l/1\r\n"),
-            "{ical}"
-        );
-        assert!(!ical.contains("SKYPETEAMS"), "{ical}");
-        assert!(!ical.contains("teams.x.org/l/0"), "{ical}");
-
-        let back = MsgraphEvent::from_ical(ical.as_bytes()).unwrap();
-        assert!(back.online_meeting.is_none());
-        assert!(back.is_online_meeting.is_unset());
-        assert!(
-            !stash_lines(&back.single_value_extended_properties)
-                .iter()
-                .any(|line| line.contains("CONFERENCE") || line.contains("SKYPETEAMS")),
-            "{back:?}"
-        );
-    }
-
-    #[test]
-    fn an_online_meeting_asked_for_sets_is_online_meeting_once() {
-        let base = master().to_ical();
-        let asked = base.replace(
-            "SUMMARY:Stand-up\r\n",
-            "SUMMARY:Stand-up\r\nX-PIMDIR-ONLINE-MEETING:TRUE\r\n",
-        );
-        assert_ne!(asked, base);
-
-        let created = MsgraphEvent::from_ical(asked.as_bytes()).unwrap();
-        assert_eq!(created.is_online_meeting, MsgraphField::Set(true));
-        assert!(
-            !stash_lines(&created.single_value_extended_properties)
-                .iter()
-                .any(|line| line.contains("ONLINE-MEETING")),
-            "{created:?}"
-        );
-        let body = serde_json::to_value(&created).unwrap();
-        assert_eq!(body["isOnlineMeeting"], true);
-
-        let patch = MsgraphEvent::update_from_ical(asked.as_bytes(), base.as_bytes()).unwrap();
-        assert_eq!(patch.is_online_meeting, MsgraphField::Set(true));
-
-        // NOTE: a later edit of a document still asking leaves it alone.
-        let edited = asked.replace("SUMMARY:Stand-up", "SUMMARY:Daily");
-        let patch = MsgraphEvent::update_from_ical(edited.as_bytes(), asked.as_bytes()).unwrap();
-        assert!(patch.is_online_meeting.is_unset());
-
-        let declined = base.replace(
-            "SUMMARY:Stand-up\r\n",
-            "SUMMARY:Stand-up\r\nX-PIMDIR-ONLINE-MEETING:FALSE\r\n",
-        );
-        let event = MsgraphEvent::from_ical(declined.as_bytes()).unwrap();
-        assert!(event.is_online_meeting.is_unset());
-        let body = serde_json::to_value(&event).unwrap();
-        assert!(body.get("isOnlineMeeting").is_none());
     }
 
     #[test]
@@ -3521,9 +3549,6 @@ mod tests {
             None
         );
     }
-
-    /// The EXDATE of the 25 November occurrence.
-    const EXDATE: &str = "EXDATE;TZID=Europe/Paris:20261125T140000\r\n";
 
     /// A daily series of four from 23 November at 14:00 in Paris, `extra`
     /// in its master and `overrides` after it.
@@ -3858,30 +3883,6 @@ mod tests {
         let ical = event.to_ical();
 
         assert!(ical.contains("DTSTART;VALUE=DATE:20300110\r\n"), "{ical}");
-    }
-
-    #[test]
-    fn an_html_body_reads_as_the_text_it_shows() {
-        let styled = "<html><head><title>t</title><style>p {margin:0}</style></head>\
-            <body><script>var a = 1 > 0;</script><p>Hi</p><p>there</p></body></html>";
-        assert_eq!(strip_html(styled), "Hi\nthere");
-
-        assert_eq!(
-            strip_html("<div>line one<br>\r\nline two<BR/>line three</div>"),
-            "line one\nline two\nline three"
-        );
-        assert_eq!(strip_html("a<!-- b > c -->d"), "ad");
-
-        // NOTE: one pass, so the text `&lt;` does not turn into a `<`.
-        assert_eq!(strip_html("&amp;lt; &amp;amp; &lt;b&gt;"), "&lt; &amp; <b>");
-        assert_eq!(
-            strip_html("&quot;caf&#233;&#x20AC;&apos; a&nbsp;b&#160;c"),
-            "\"caf\u{e9}\u{20ac}' a b c"
-        );
-        assert_eq!(
-            strip_html("R&D & co; &bogus; &#xD800; &"),
-            "R&D & co; &bogus; &#xD800; &"
-        );
     }
 
     /// A read whose text body Exchange turned into HTML, as it always does.

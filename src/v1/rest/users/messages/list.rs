@@ -1,3 +1,5 @@
+//! # Message list
+//!
 //! List Microsoft Graph messages (`GET /me/messages` or
 //! `GET /me/mailFolders/{id}/messages`).
 //!
@@ -5,31 +7,28 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_serialize};
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        page::MsgraphPage,
-        query::to_query_pairs,
-        rest::users::messages::MsgraphMessage,
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    page::MsgraphPage,
+    rest::users::messages::MsgraphMessage,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
 /// One page of messages, with their count when `$count` asked for it.
-pub type MsgraphMessagesListResponse = MsgraphPage<MsgraphMessage>;
+pub type MsgraphMessageListResponse = MsgraphPage<MsgraphMessage>;
 
 /// OData query parameters for listing messages.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub struct MsgraphMessagesListParams<'a> {
+pub struct MsgraphMessageListParams<'a> {
     /// Maximum number of messages per page (`$top`).
     #[serde(rename = "$top")]
     pub top: Option<u32>,
@@ -59,67 +58,40 @@ pub struct MsgraphMessagesListParams<'a> {
 }
 
 /// Lists the Microsoft Graph messages of a mailbox or mail folder.
-pub struct MsgraphMessagesList {
-    send: MsgraphSend<MsgraphMessagesListResponse>,
-}
+///
+/// Lists messages in the whole mailbox, or in `folder` when given (a
+/// folder id or a well-known name such as `inbox`).
+///
+/// `max_page_size` asks Graph for at most that many items per page
+/// (`Prefer: odata.maxpagesize={size}`, see
+/// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
+/// across pages: ask it again on every page request, the ones built
+/// from an `@odata.nextLink` included.
+pub async fn msgraph_message_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    user_id: &str,
+    folder: Option<&str>,
+    params: &MsgraphMessageListParams<'_>,
+    max_page_size: Option<u32>,
+) -> Result<MsgraphSendOutput<MsgraphMessageListResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph messages listing");
+    trace!("folder: {folder:?}");
+    trace!("params: {params:?}");
 
-impl MsgraphMessagesList {
-    /// Lists messages in the whole mailbox, or in `folder` when given (a
-    /// folder id or a well-known name such as `inbox`).
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        folder: Option<&str>,
-        params: &MsgraphMessagesListParams,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph messages listing");
-        trace!("folder: {folder:?}");
-        trace!("params: {params:?}");
+    let user = user_path(user_id)?;
+    let path = match folder {
+        Some(folder) => format!("{user}/mailFolders/{}/messages", path_segment(folder)?),
+        None => format!("{user}/messages"),
+    };
+    let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
+    url.query_pairs_mut()
+        .extend_pairs(http_query_serialize(params)?);
 
-        let user = user_path(user_id)?;
-        let path = match folder {
-            Some(folder) => format!("{user}/mailFolders/{}/messages", path_segment(folder)?),
-            None => format!("{user}/messages"),
-        };
-        let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-        url.query_pairs_mut().extend_pairs(to_query_pairs(params));
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-
-    /// Asks Graph for at most `size` items per page
-    /// (`Prefer: odata.maxpagesize={size}`), see
-    /// [`MsgraphSend::max_page_size`]. Graph keeps no memory of it
-    /// across pages: chain it on every page request, the ones built
-    /// from an `@odata.nextLink` included.
-    pub fn max_page_size(mut self, size: u32) -> Self {
-        self.send = self.send.max_page_size(size);
-        self
-    }
-}
-
-impl MsgraphCoroutine for MsgraphMessagesList {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphMessagesListResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("messages listed");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::v1::rest::users::messages::list::MsgraphMessagesListResponse;
-
-    #[test]
-    fn a_counted_page_carries_its_count() {
-        let body = r#"{"@odata.count":3,"value":[]}"#;
-        let page: MsgraphMessagesListResponse = serde_json::from_str(body).unwrap();
-        assert_eq!(page.count, Some(3));
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("messages listed");
+    trace!("out: {out:?}");
+    Ok(out)
 }

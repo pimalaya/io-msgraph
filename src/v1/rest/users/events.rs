@@ -1,3 +1,5 @@
+//! # Events
+//!
 //! Microsoft Graph events (`users.events`): list, get, create, update,
 //! delete, the instances of a series, the calendar view and its delta.
 //!

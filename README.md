@@ -2,11 +2,10 @@
 
 Microsoft Graph API client library for Rust
 
-This library is composed of 3 feature-gated layers:
+This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole Microsoft Graph REST logic, usable anywhere
-- Mid-level **light client**: a standard, blocking client wrapping a stream you opened yourself
-- High-level **full client**: the light client plus TCP connections and TLS negotiations handled for you
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole Microsoft Graph REST logic, each request one io-http `HttpSend` that the host answers, usable anywhere
+- High-level **commands**: `MsgraphRun` and `MsgraphRunAsync`, io-free's runners extended with one command per operation, called on the application's `app!` catalogue with a `MsgraphSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-net-std](https://github.com/pimalaya/io-net-std) ships one)
 
 ## Table of contents
 
@@ -22,14 +21,14 @@ This library is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std state machines, usable from any blocking or async runtime. Without it, only the vocabulary is compiled: resource types, field selectors, query serializer, iCalendar and vCard projections.
+- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std `async fn`s asking io-http's `HttpSend`, usable from any blocking or async runtime. Without it, only the vocabulary is compiled: resource types, field selectors, iCalendar and vCard projections.
 - **Mail**: folders, messages and attachments, raw MIME downloads, drafts and sending.
 - **Contacts, calendars and To Do**: contact folders, calendars and events, task lists and their tasks.
 - **Incremental sync**: delta queries return only what changed since the last round.
 - **Batching**: up to 20 requests in one HTTP call.
 - **iCalendar and vCard** (`ical`, `vcard` features): events and tasks as iCalendar, contacts as vCard, and back.
-- **Blocking client** wrapping any stream you opened yourself (requires `std` feature).
-- **Full client**: TLS via Rustls (`rustls-ring` default, `rustls-aws`) or Native TLS (`native-tls`).
+- **io-pim backend** (`pim` feature): the mail, with `vcard` the contacts and with `ical` the calendars, of a mailbox behind the capabilities of [io-pim](https://github.com/pimalaya/io-pim).
+- **Commands** (requires `client` feature): `MsgraphRun` and `MsgraphRunAsync`, every operation as a command of the application's catalogue, the connections of a session kept alive from command to command. The crate ships no client and picks no TLS provider: the catalogue's net module connects.
 
 > [!TIP]
 > I/O Microsoft Graph is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-msgraph/latest/features).
@@ -53,6 +52,27 @@ Microsoft Graph is a single API spanning many domains; io-msgraph covers it incr
 | users.todo.lists.tasks     | list, get, create, update, delete, track changes with delta, list checklist items      |
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, then calls the commands of `MsgraphRun` on it, lending each a `MsgraphSession` that holds the credential, the mailbox owner and the connections kept from command to command:
+
+```rust,ignore
+use io_free::app;
+use io_msgraph::v1::client::{MsgraphRun, MsgraphSession};
+use secrecy::SecretString;
+
+app! {
+    net: io_net_std;
+    env: io_env_std;
+}
+
+let mut app = App::new(&config);
+let mut session = MsgraphSession::new(SecretString::from("Bearer token"));
+
+let me = app.msgraph_user_get(&mut session)?.response;
+let folders = app.msgraph_mail_folder_list(&mut session, &Default::default())?.response;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `MsgraphRunAsync`, each a `Send` future. A coroutine generic over its response (`msgraph_send`, `msgraph_page_get`) runs through `MsgraphSession::run` inside `app.run`.
 
 See documentation at [docs.rs](https://docs.rs/io-msgraph/latest/io_msgraph).
 

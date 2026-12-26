@@ -1,60 +1,46 @@
+//! # Contact update
+//!
 //! Update a Microsoft Graph contact (`PATCH /me/contacts/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/contact-update>
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        rest::users::contacts::MsgraphContact,
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    rest::users::contacts::MsgraphContact,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
 /// Updates a Microsoft Graph contact.
-pub struct MsgraphContactUpdate {
-    send: MsgraphSend<MsgraphContact>,
-}
+///
+/// Patches the contact `id` with the set and null fields of
+/// `contact`.
+pub async fn msgraph_contact_update<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    user_id: &str,
+    id: &str,
+    contact: &MsgraphContact,
+) -> Result<MsgraphSendOutput<MsgraphContact>, MsgraphSendError> {
+    debug!("prepare microsoft graph contact update");
+    trace!("id: {id:?}");
 
-impl MsgraphContactUpdate {
-    /// Patches the contact `id` with the set and null fields of
-    /// `contact`.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        id: &str,
-        contact: &MsgraphContact,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph contact update");
-        trace!("id: {id:?}");
-        trace!("contact: {contact:?}");
+    let user = user_path(user_id)?;
+    let url =
+        Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/contacts/{}", path_segment(id)?))?;
+    let request = MsgraphRequest::patch_json(http_auth, url, contact)?;
 
-        let user = user_path(user_id)?;
-        let url = Url::parse(MSGRAPH_API_BASE)?
-            .join(&format!("{user}/contacts/{}", path_segment(id)?))?;
-        let send = MsgraphSend::patch_json(auth, url, contact)?;
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphContactUpdate {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphContact>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("contact updated");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("contact updated");
+    trace!("out: {out:?}");
+    Ok(out)
 }

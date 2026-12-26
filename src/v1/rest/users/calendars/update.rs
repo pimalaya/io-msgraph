@@ -1,59 +1,45 @@
+//! # Calendar update
+//!
 //! Update a Microsoft Graph calendar (`PATCH /me/calendars/{id}`).
 //!
 //! <https://learn.microsoft.com/en-us/graph/api/calendar-update>
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        rest::users::calendars::MsgraphCalendar,
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    rest::users::calendars::MsgraphCalendar,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
 /// Updates a Microsoft Graph calendar.
-pub struct MsgraphCalendarUpdate {
-    send: MsgraphSend<MsgraphCalendar>,
-}
+///
+/// Patches the calendar `id` with the set and null fields of `calendar`.
+pub async fn msgraph_calendar_update<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    user_id: &str,
+    id: &str,
+    calendar: &MsgraphCalendar,
+) -> Result<MsgraphSendOutput<MsgraphCalendar>, MsgraphSendError> {
+    debug!("prepare microsoft graph calendar update");
+    trace!("id: {id:?}");
 
-impl MsgraphCalendarUpdate {
-    /// Patches the calendar `id` with the set and null fields of `calendar`.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        id: &str,
-        calendar: &MsgraphCalendar,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph calendar update");
-        trace!("id: {id:?}");
-        trace!("calendar: {calendar:?}");
+    let user = user_path(user_id)?;
+    let url =
+        Url::parse(MSGRAPH_API_BASE)?.join(&format!("{user}/calendars/{}", path_segment(id)?))?;
+    let request = MsgraphRequest::patch_json(http_auth, url, calendar)?;
 
-        let user = user_path(user_id)?;
-        let url = Url::parse(MSGRAPH_API_BASE)?
-            .join(&format!("{user}/calendars/{}", path_segment(id)?))?;
-        let send = MsgraphSend::patch_json(auth, url, calendar)?;
-
-        Ok(Self { send })
-    }
-}
-
-impl MsgraphCoroutine for MsgraphCalendarUpdate {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphCalendar>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("calendar updated");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("calendar updated");
+    trace!("out: {out:?}");
+    Ok(out)
 }

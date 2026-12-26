@@ -1,3 +1,5 @@
+//! # Event list
+//!
 //! List Microsoft Graph events (`GET /me/events` or
 //! `GET /me/calendars/{id}/events`).
 //!
@@ -9,31 +11,31 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{
+    coroutine::HttpSend,
+    rfc3986::{query::http_query_serialize, redact::HttpUrlLog},
+};
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        page::{MsgraphPage, link_url},
-        query::to_query_pairs,
-        rest::users::events::MsgraphEvent,
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    page::{MsgraphPage, link_url},
+    rest::users::events::MsgraphEvent,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
 /// One page of events.
-pub type MsgraphEventsListResponse = MsgraphPage<MsgraphEvent>;
+pub type MsgraphEventListResponse = MsgraphPage<MsgraphEvent>;
 
 /// OData query parameters for listing events.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub struct MsgraphEventsListParams<'a> {
+pub struct MsgraphEventListParams<'a> {
     /// Maximum number of events per page (`$top`).
     #[serde(rename = "$top")]
     pub top: Option<u32>,
@@ -55,67 +57,66 @@ pub struct MsgraphEventsListParams<'a> {
 }
 
 /// Lists the Microsoft Graph events of a calendar.
-pub struct MsgraphEventsList {
-    send: MsgraphSend<MsgraphEventsListResponse>,
+///
+/// Lists the events of the default calendar, or of `calendar` when
+/// given (a calendar id).
+///
+/// `max_page_size` asks Graph for at most that many items per page
+/// (`Prefer: odata.maxpagesize={size}`, see
+/// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
+/// across pages: ask it again on every page request, the ones built
+/// from an `@odata.nextLink` included.
+pub async fn msgraph_event_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    user_id: &str,
+    calendar: Option<&str>,
+    params: &MsgraphEventListParams<'_>,
+    max_page_size: Option<u32>,
+) -> Result<MsgraphSendOutput<MsgraphEventListResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph events listing");
+    trace!("calendar: {calendar:?}");
+    trace!("params: {params:?}");
+
+    let user = user_path(user_id)?;
+    let path = match calendar {
+        Some(calendar) => format!("{user}/calendars/{}/events", path_segment(calendar)?),
+        None => format!("{user}/events"),
+    };
+    let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
+    url.query_pairs_mut()
+        .extend_pairs(http_query_serialize(params)?);
+
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
+
+    let out = msgraph_send(io, request).await?;
+    debug!("events listed");
+    trace!("out: {out:?}");
+    Ok(out)
 }
 
-impl MsgraphEventsList {
-    /// Lists the events of the default calendar, or of `calendar` when
-    /// given (a calendar id).
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        calendar: Option<&str>,
-        params: &MsgraphEventsListParams,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph events listing");
-        trace!("calendar: {calendar:?}");
-        trace!("params: {params:?}");
+/// Continues a listing from an `@odata.nextLink`, sent as-is. A link
+/// off the Microsoft Graph origin is refused.
+///
+/// `max_page_size` asks Graph for at most that many items per page
+/// (`Prefer: odata.maxpagesize={size}`, see
+/// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
+/// across pages: ask it again on every page request, the ones built
+/// from an `@odata.nextLink` included.
+pub async fn msgraph_event_list_from_link<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    link: &str,
+    max_page_size: Option<u32>,
+) -> Result<MsgraphSendOutput<MsgraphEventListResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph events listing from link");
+    trace!("link: {}", HttpUrlLog(link));
 
-        let user = user_path(user_id)?;
-        let path = match calendar {
-            Some(calendar) => format!("{user}/calendars/{}/events", path_segment(calendar)?),
-            None => format!("{user}/events"),
-        };
-        let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-        url.query_pairs_mut().extend_pairs(to_query_pairs(params));
+    let url = link_url(link)?;
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-
-    /// Continues a listing from an `@odata.nextLink`, sent as-is. A link
-    /// off the Microsoft Graph origin is refused.
-    pub fn from_link(auth: &HttpAuthBearer, link: &str) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph events listing from link");
-        trace!("link: {link}");
-
-        let url = link_url(link)?;
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-
-    /// Asks Graph for at most `size` items per page
-    /// (`Prefer: odata.maxpagesize={size}`), see
-    /// [`MsgraphSend::max_page_size`]. Graph keeps no memory of it
-    /// across pages: chain it on every page request, the ones built
-    /// from an `@odata.nextLink` included.
-    pub fn max_page_size(mut self, size: u32) -> Self {
-        self.send = self.send.max_page_size(size);
-        self
-    }
-}
-
-impl MsgraphCoroutine for MsgraphEventsList {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphEventsListResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("events listed");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("events listed");
+    trace!("out: {out:?}");
+    Ok(out)
 }

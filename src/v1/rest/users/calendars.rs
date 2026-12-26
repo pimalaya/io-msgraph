@@ -1,3 +1,5 @@
+//! # Calendars
+//!
 //! Microsoft Graph calendars (`users.calendars`): list, get, create,
 //! update, delete.
 //!

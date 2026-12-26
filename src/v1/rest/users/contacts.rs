@@ -1,3 +1,5 @@
+//! # Contacts
+//!
 //! Microsoft Graph contacts (`users.contacts`): list, delta, get,
 //! create, update, delete.
 //!

@@ -35,13 +35,6 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::v1::{
-    field::MsgraphField,
-    rest::users::{
-        contacts::{MsgraphContact, MsgraphPhysicalAddress, MsgraphSingleValueExtendedProperty},
-        messages::MsgraphEmailAddress,
-    },
-};
 use serde_json::{from_value, to_value};
 use vcard::{
     param::VcardParam,
@@ -50,7 +43,7 @@ use vcard::{
         r#fn::FN, impp::IMPP, n::N, nickname::NICKNAME, note::NOTE, org::ORG, related::RELATED,
         role::ROLE, tel::TEL, title::TITLE, url::URL,
     },
-    tree::{cst::VcardCst, error::VcardParseError, line::VcardLine, prop::lens::VcardPropLens},
+    tree::{cst::VcardCst, line::VcardLine, prop::lens::VcardPropLens},
     value::{
         VcardValue,
         adr::VcardAdr,
@@ -59,6 +52,14 @@ use vcard::{
         org::VcardOrg,
         text::{VcardText, VcardTextList},
         uri::VcardUri,
+    },
+};
+
+use crate::v1::{
+    field::MsgraphField,
+    rest::users::{
+        contacts::{MsgraphContact, MsgraphPhysicalAddress, MsgraphSingleValueExtendedProperty},
+        messages::MsgraphEmailAddress,
     },
 };
 
@@ -320,7 +321,23 @@ impl MsgraphContact {
     /// UID rides the stash too, which is what keeps a contact's identity
     /// across a sync with another source.
     pub fn from_vcard(vcard: &str) -> Result<Self, MsgraphContactVcardError> {
-        let card = VcardCst::parse(vcard).map_err(MsgraphContactVcardError::Parse)?;
+        let (contact, _) = Self::project(vcard)?;
+        Ok(contact)
+    }
+
+    /// The names of the properties of a vCard too long for the stash, which
+    /// [`Self::from_vcard`], and so a create or an update body, leaves out:
+    /// upper-cased, with their group.
+    pub fn dropped_from_vcard(vcard: &str) -> Result<Vec<String>, MsgraphContactVcardError> {
+        let (_, dropped) = Self::project(vcard)?;
+        Ok(dropped)
+    }
+
+    /// The contact of [`Self::from_vcard`], beside the names of
+    /// [`Self::dropped_from_vcard`].
+    fn project(vcard: &str) -> Result<(Self, Vec<String>), MsgraphContactVcardError> {
+        let card =
+            VcardCst::parse(vcard).map_err(|err| MsgraphContactVcardError::Parse(Box::new(err)))?;
         let version = card.version();
 
         let mut display_name = None;
@@ -349,6 +366,7 @@ impl MsgraphContact {
         let mut categories = Vec::new();
         let mut notes = Vec::new();
         let mut stash = Vec::new();
+        let mut dropped = Vec::new();
         let mut name_seen = false;
 
         // NOTE: Outlook stores fixed slots behind the Graph collections:
@@ -606,11 +624,13 @@ impl MsgraphContact {
 
                 if raw.len() <= MAX_STASH_LINE {
                     stash.push(raw);
+                } else {
+                    dropped.push(line.name.get().to_uppercase());
                 }
             }
         }
 
-        Ok(MsgraphContact {
+        let contact = MsgraphContact {
             display_name: MsgraphField::set_or_null(display_name),
             given_name: MsgraphField::set_or_null(given_name),
             middle_name: MsgraphField::set_or_null(middle_name),
@@ -648,7 +668,9 @@ impl MsgraphContact {
                 },
             ]),
             ..Default::default()
-        })
+        };
+
+        Ok((contact, dropped))
     }
 
     /// Projects a vCard onto an update body: the fields differing from the base
@@ -726,8 +748,9 @@ impl MsgraphContact {
     /// Projects a vCard onto a create body: the full-state projection minus the
     /// explicit nulls and empty collections.
     ///
-    /// They are no-ops on a fresh resource, and the Outlook backend rejects null
-    /// complex properties on POST with an internal server error (HTTP 500).
+    /// They are no-ops on a fresh resource, and the Outlook backend rejects
+    /// null complex properties on POST with an internal server error (HTTP
+    /// 500).
     pub fn create_from_vcard(vcard: &str) -> Result<Self, MsgraphContactVcardError> {
         let mut contact = Self::from_vcard(vcard)?;
 
@@ -751,7 +774,7 @@ impl MsgraphContact {
 #[derive(Debug)]
 pub enum MsgraphContactVcardError {
     /// The vCard does not parse.
-    Parse(VcardParseError),
+    Parse(Box<dyn core::error::Error + Send + Sync>),
     /// The projected contact does not reshape through JSON.
     Json(serde_json::Error),
 }
@@ -957,8 +980,84 @@ fn type_values(line: &VcardLine) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::v1::rest::users::contacts::tests::*;
+    use crate::v1::{
+        field::MsgraphField,
+        rest::users::{
+            contacts::{
+                MsgraphContact, MsgraphPhysicalAddress, MsgraphSingleValueExtendedProperty,
+                tests::*, vcard::*,
+            },
+            messages::MsgraphEmailAddress,
+        },
+    };
+
+    /// A card holding `extra`, its lines ended by `eol`.
+    fn stashing(extra: &str, eol: &str) -> String {
+        ["BEGIN:VCARD", "VERSION:4.0", "FN:X", extra, "END:VCARD", ""].join(eol)
+    }
+
+    #[test]
+    fn an_unmanaged_line_round_trips_whatever_its_folds() {
+        let heads = [
+            "X-CUSTOM",
+            "KEY;MEDIATYPE=application/pgp-keys",
+            "item1.X-ABLABEL;X-TITLE=\"Caf\u{e9}, Z\u{fc}rich\"",
+        ];
+
+        for head in heads {
+            for len in 0..=160 {
+                let line = format!("{head}:{}", sample(len));
+
+                for width in [1, 2, 3, 7, 74, 75, 76, usize::MAX] {
+                    for eol in ["\r\n", "\n"] {
+                        let card = stashing(&folded(&line, width, eol), eol);
+                        let contact = MsgraphContact::from_vcard(&card).unwrap();
+
+                        let stash = stash_lines(&contact);
+                        assert_eq!(stash, [line.as_str()], "width {width}");
+
+                        let back = unfolded(&contact.to_vcard());
+                        assert!(back.contains(&line), "width {width}: {back:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fax_or_a_pager_is_stashed_rather_than_filed_as_a_phone() {
+        let kept = [
+            "TEL;TYPE=fax:+331",
+            "TEL;TYPE=work,fax:+332",
+            "TEL;TYPE=\"home,fax\":+333",
+            "TEL;TYPE=PAGER:+334",
+            "TEL;WORK;FAX:+335",
+        ];
+        let filed = [
+            "TEL;TYPE=work:+336",
+            "TEL;TYPE=\"voice,home\":+337",
+            "TEL;CELL:+338",
+        ];
+        let card = stashing(
+            &[kept.join("\r\n"), filed.join("\r\n")].join("\r\n"),
+            "\r\n",
+        );
+
+        let contact = MsgraphContact::from_vcard(&card).unwrap();
+
+        assert_eq!(
+            contact.business_phones,
+            MsgraphField::Set(vec!["+336".into()])
+        );
+        assert_eq!(contact.home_phones, MsgraphField::Set(vec!["+337".into()]));
+        assert_eq!(contact.mobile_phone, MsgraphField::Set("+338".into()));
+        assert_eq!(stash_lines(&contact), kept);
+
+        let back = contact.to_vcard();
+        for line in kept {
+            assert!(back.contains(&format!("{line}\r\n")), "{back}");
+        }
+    }
 
     /// A contact filling every field the projection manages.
     fn full_contact() -> MsgraphContact {
@@ -1367,39 +1466,6 @@ mod tests {
         assert!(!vcard.contains("UID:AAMkAGI2"));
     }
 
-    /// A card holding `extra`, its lines ended by `eol`.
-    fn stashing(extra: &str, eol: &str) -> String {
-        ["BEGIN:VCARD", "VERSION:4.0", "FN:X", extra, "END:VCARD", ""].join(eol)
-    }
-
-    #[test]
-    fn an_unmanaged_line_round_trips_whatever_its_folds() {
-        let heads = [
-            "X-CUSTOM",
-            "KEY;MEDIATYPE=application/pgp-keys",
-            "item1.X-ABLABEL;X-TITLE=\"Caf\u{e9}, Z\u{fc}rich\"",
-        ];
-
-        for head in heads {
-            for len in 0..=160 {
-                let line = format!("{head}:{}", sample(len));
-
-                for width in [1, 2, 3, 7, 74, 75, 76, usize::MAX] {
-                    for eol in ["\r\n", "\n"] {
-                        let card = stashing(&folded(&line, width, eol), eol);
-                        let contact = MsgraphContact::from_vcard(&card).unwrap();
-
-                        let stash = stash_lines(&contact);
-                        assert_eq!(stash, [line.as_str()], "width {width}");
-
-                        let back = unfolded(&contact.to_vcard());
-                        assert!(back.contains(&line), "width {width}: {back:?}");
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn a_folded_uid_reads_back_whole() {
         let uid = "040000008200E00074C5B7101A82".repeat(4);
@@ -1471,41 +1537,6 @@ mod tests {
             serde_json::to_value(&patch).unwrap(),
             serde_json::json!({"displayName": "X", "generation": null})
         );
-    }
-
-    #[test]
-    fn a_fax_or_a_pager_is_stashed_rather_than_filed_as_a_phone() {
-        let kept = [
-            "TEL;TYPE=fax:+331",
-            "TEL;TYPE=work,fax:+332",
-            "TEL;TYPE=\"home,fax\":+333",
-            "TEL;TYPE=PAGER:+334",
-            "TEL;WORK;FAX:+335",
-        ];
-        let filed = [
-            "TEL;TYPE=work:+336",
-            "TEL;TYPE=\"voice,home\":+337",
-            "TEL;CELL:+338",
-        ];
-        let card = stashing(
-            &[kept.join("\r\n"), filed.join("\r\n")].join("\r\n"),
-            "\r\n",
-        );
-
-        let contact = MsgraphContact::from_vcard(&card).unwrap();
-
-        assert_eq!(
-            contact.business_phones,
-            MsgraphField::Set(vec!["+336".into()])
-        );
-        assert_eq!(contact.home_phones, MsgraphField::Set(vec!["+337".into()]));
-        assert_eq!(contact.mobile_phone, MsgraphField::Set("+338".into()));
-        assert_eq!(stash_lines(&contact), kept);
-
-        let back = contact.to_vcard();
-        for line in kept {
-            assert!(back.contains(&format!("{line}\r\n")), "{back}");
-        }
     }
 
     #[test]

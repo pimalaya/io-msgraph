@@ -1,3 +1,5 @@
+//! # Contact list
+//!
 //! List Microsoft Graph contacts (`GET /me/contacts` or
 //! `GET /me/contactFolders/{id}/contacts`).
 //!
@@ -5,31 +7,28 @@
 
 use alloc::format;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_serialize};
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    msgraph_try,
-    v1::{
-        page::MsgraphPage,
-        query::to_query_pairs,
-        rest::users::contacts::MsgraphContact,
-        send::{
-            MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, MsgraphSendOutput, path_segment,
-            user_path,
-        },
+use crate::v1::{
+    page::MsgraphPage,
+    rest::users::contacts::MsgraphContact,
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
     },
 };
 
 /// One page of contacts.
-pub type MsgraphContactsListResponse = MsgraphPage<MsgraphContact>;
+pub type MsgraphContactListResponse = MsgraphPage<MsgraphContact>;
 
 /// OData query parameters for listing contacts.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
-pub struct MsgraphContactsListParams<'a> {
+pub struct MsgraphContactListParams<'a> {
     /// Maximum number of contacts per page (`$top`).
     #[serde(rename = "$top")]
     pub top: Option<u32>,
@@ -54,55 +53,40 @@ pub struct MsgraphContactsListParams<'a> {
 }
 
 /// Lists the Microsoft Graph contacts of a contact folder.
-pub struct MsgraphContactsList {
-    send: MsgraphSend<MsgraphContactsListResponse>,
-}
+///
+/// Lists contacts in the default Contacts folder, or in `folder`
+/// when given (a contact folder id).
+///
+/// `max_page_size` asks Graph for at most that many items per page
+/// (`Prefer: odata.maxpagesize={size}`, see
+/// [`MsgraphRequest::max_page_size`]). Graph keeps no memory of it
+/// across pages: ask it again on every page request, the ones built
+/// from an `@odata.nextLink` included.
+pub async fn msgraph_contact_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    user_id: &str,
+    folder: Option<&str>,
+    params: &MsgraphContactListParams<'_>,
+    max_page_size: Option<u32>,
+) -> Result<MsgraphSendOutput<MsgraphContactListResponse>, MsgraphSendError> {
+    debug!("prepare microsoft graph contacts listing");
+    trace!("folder: {folder:?}");
+    trace!("params: {params:?}");
 
-impl MsgraphContactsList {
-    /// Lists contacts in the default Contacts folder, or in `folder`
-    /// when given (a contact folder id).
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        folder: Option<&str>,
-        params: &MsgraphContactsListParams,
-    ) -> Result<Self, MsgraphSendError> {
-        debug!("prepare microsoft graph contacts listing");
-        trace!("folder: {folder:?}");
-        trace!("params: {params:?}");
+    let user = user_path(user_id)?;
+    let path = match folder {
+        Some(folder) => format!("{user}/contactFolders/{}/contacts", path_segment(folder)?),
+        None => format!("{user}/contacts"),
+    };
+    let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
+    url.query_pairs_mut()
+        .extend_pairs(http_query_serialize(params)?);
 
-        let user = user_path(user_id)?;
-        let path = match folder {
-            Some(folder) => format!("{user}/contactFolders/{}/contacts", path_segment(folder)?),
-            None => format!("{user}/contacts"),
-        };
-        let mut url = Url::parse(MSGRAPH_API_BASE)?.join(&path)?;
-        url.query_pairs_mut().extend_pairs(to_query_pairs(params));
+    let request = MsgraphRequest::get(http_auth, url).max_page_size_opt(max_page_size);
 
-        let send = MsgraphSend::get(auth, url);
-
-        Ok(Self { send })
-    }
-
-    /// Asks Graph for at most `size` items per page
-    /// (`Prefer: odata.maxpagesize={size}`), see
-    /// [`MsgraphSend::max_page_size`]. Graph keeps no memory of it
-    /// across pages: chain it on every page request, the ones built
-    /// from an `@odata.nextLink` included.
-    pub fn max_page_size(mut self, size: u32) -> Self {
-        self.send = self.send.max_page_size(size);
-        self
-    }
-}
-
-impl MsgraphCoroutine for MsgraphContactsList {
-    type Yield = MsgraphYield;
-    type Return = Result<MsgraphSendOutput<MsgraphContactsListResponse>, MsgraphSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> MsgraphCoroutineState<Self::Yield, Self::Return> {
-        let out = msgraph_try!(&mut self.send, arg);
-        debug!("contacts listed");
-        trace!("out: {out:?}");
-        MsgraphCoroutineState::Complete(Ok(out))
-    }
+    let out = msgraph_send(io, request).await?;
+    debug!("contacts listed");
+    trace!("out: {out:?}");
+    Ok(out)
 }

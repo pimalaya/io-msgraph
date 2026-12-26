@@ -1,3 +1,5 @@
+//! # Checklist items
+//!
 //! Microsoft To Do checklist items (`users.todo.lists.tasks.checklistItems`):
 //! the steps of a task, listed.
 //!

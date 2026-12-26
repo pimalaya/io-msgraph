@@ -27,3 +27,6 @@ A TEL typed `fax` or `pager` SHALL be stashed rather than fill a phone slot, wha
 - GIVEN a base card `FN:Jane the Pilot`, `N:Doe;Jane;;;`, and the same card with `ORG:Acme` added
 - WHEN `update_from_vcard` projects the edit
 - THEN the patch sets `companyName` and `displayName: "Jane the Pilot"`
+
+### Requirement: A line too long for the stash is named
+A line the projection does not map and whose logical line is longer than 8 KiB SHALL be left out of the stash, and `MsgraphContact::dropped_from_vcard` SHALL give its name, upper-cased with its group, in the order of the vCard.
